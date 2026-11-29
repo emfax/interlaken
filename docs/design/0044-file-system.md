@@ -205,6 +205,7 @@ Files belong to a namespace (ADR-0042): its owner owns its root, its quota appli
   - **Keys.** Each staging writes its own object, `PREFIX/HASH-SUFFIX`, rather than one object per hash. So deleting a collected chunk's object can't race with staging the same content again. Chunk rows record the store and key, and their size.
   - **Collection.** Objects are deleted from a trash table (`engine_fs_trash`) after the rows referring to them are gone, so a crash or failed deletion is retried. Dropping a namespace trashes its objects.
   - **Failures.** Object store failures are `58030`.
+  - **Host-built stores.** With the `object-store` feature, a host may pass a store it built itself (`ObjectStoreConfig::custom`, `ObjectStoreLocation::Custom`), for example one that wraps another with encryption, a cache or mirroring. The database still records only the store's name. The engine re-exports `object_store` so the host builds against the same version.
   - **Testing.** Integration tests use the directory store. One test runs against a real S3-compatible service when the environment names one.
   - **Not built:** moving a namespace between stores, and caches on each node.
 - **Empty Cedar schemas.** Testing exposed a bug: a database with no entity types generated a Cedar schema whose actions had an empty resource list, which Cedar rejects. So no Cedar policies could be activated before the first entity type was declared. The actions now apply to nothing until there are entity types.

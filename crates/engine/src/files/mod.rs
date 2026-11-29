@@ -21,4 +21,6 @@ pub(crate) use settings::forget as forget_file_namespace;
 pub use settings::{FileOptions, FileUsage};
 pub(crate) use stores::FileStores;
 pub use stores::{FileStore, ObjectStoreConfig, ObjectStoreLocation};
+#[cfg(feature = "object-store")]
+pub use stores::CustomStore;
 pub use writer::FileWriter;

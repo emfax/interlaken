@@ -46,6 +46,11 @@ pub use sqlstate::{SQLSTATES, SqlState};
 pub use subscription::Subscription;
 pub use telemetry::{METRICS, describe_metrics};
 
+/// The `object_store` crate, so a host building its own store
+/// ([`files::ObjectStoreConfig::custom`]) uses the same version.
+#[cfg(feature = "object-store")]
+pub use object_store;
+
 /// The README's examples, compiled and run as doc tests so they stay correct.
 #[cfg(doctest)]
 #[doc = include_str!("../../../README.md")]
