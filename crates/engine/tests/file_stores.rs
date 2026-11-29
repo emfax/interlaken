@@ -287,7 +287,10 @@ async fn hosts_can_supply_their_own_store() {
     fs.remove("/big").await.unwrap();
     let collected = engine.collect_files(Duration::ZERO).await.unwrap();
     assert_eq!(collected.objects, 2);
-    assert!(keys(store.as_ref()).await.is_empty(), "collected through the store");
+    assert!(
+        keys(store.as_ref()).await.is_empty(),
+        "collected through the store"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

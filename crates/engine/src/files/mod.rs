@@ -19,8 +19,8 @@ pub use path::MAX_NAME_BYTES;
 pub use reader::FileReader;
 pub(crate) use settings::forget as forget_file_namespace;
 pub use settings::{FileOptions, FileUsage};
-pub(crate) use stores::FileStores;
-pub use stores::{FileStore, ObjectStoreConfig, ObjectStoreLocation};
 #[cfg(feature = "object-store")]
 pub use stores::CustomStore;
+pub(crate) use stores::FileStores;
+pub use stores::{FileStore, ObjectStoreConfig, ObjectStoreLocation};
 pub use writer::FileWriter;
