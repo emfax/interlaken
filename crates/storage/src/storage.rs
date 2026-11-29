@@ -199,7 +199,7 @@ pub(crate) struct Shared {
 /// Cloning is cheap; clones share the pool and database.
 #[derive(Clone)]
 pub struct FjallStorage {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
 }
 
 impl FjallStorage {

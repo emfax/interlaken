@@ -224,6 +224,25 @@ Raft still needs snapshots, for new and far-behind replicas. The log is still pu
 
 Phase 3 can begin before phase 4 by streaming into the current import. Phase 4 then removes the remaining stored copy.
 
+### Backups
+
+Embedders back a database up with the same snapshot format. This came after the phases, for Terbo's backups (Terbo ADR-0022).
+
+- **Taking one** (`FjallStorage::backup`, `Engine::backup`):
+  - **The view:** captures a view of the current data at the last commit and returns `BackupChunks`, with that commit timestamp.
+  - **Contents:** a snapshot without the replica's `meta` entries (Raft's vote, log position and membership), so it belongs to no cluster.
+  - **Export:** each chunk is exported only when asked for, as a *low-priority* storage pool job. Reads, commits and applies already queued run first, and a slow consumer slows only the backup.
+  - **Writers never wait.** While the view is open, it holds back compaction of the versions it can see, so disk grows by what changes meanwhile.
+  - **Where:** it works on any database, a cluster member included, and a follower keeps the reads off the leader.
+- **Restoring one** (`FjallStorage::begin_restore`, `Engine::begin_restore`):
+  - **Into an empty directory only:** it creates a database there and refuses a directory with anything in it.
+  - **Staging:** chunks are staged as an install receives them, decoded and checked. `Restoring::finish` checks the trailer and switches to the generation in one synced batch, then closes the database.
+  - **Opening:** the directory opens with `Engine::open`, or bootstraps a new cluster with `Engine::open_cluster`; with no replica state, the restored node starts a cluster of its own. An unfinished restore leaves a database that never switched to the backup, to be removed.
+- *Testing:* `crates/engine/tests/backups.rs`:
+  - **Concurrent writes:** a backup taken while another task commits 200 rows holds exactly the 500 rows at its timestamp, and the writes all commit.
+  - **The restore** opens with its rows and a 3 MiB file and takes writes, and the same backup bootstraps a one-voter cluster that commits through Raft.
+  - **Refusals:** a restore over an existing database, a backup missing its last chunk, and a damaged first chunk are refused.
+
 ## Consequences
 
 ### Positive

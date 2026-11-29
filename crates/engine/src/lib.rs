@@ -19,6 +19,7 @@
 
 mod attribution;
 mod authz;
+pub mod backup;
 pub mod catalog;
 mod error;
 mod feed;

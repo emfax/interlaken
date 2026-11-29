@@ -23,6 +23,7 @@
 //! - [`rows`]: the row layer, with index maintenance and primary key,
 //!   unique and NOT NULL constraints (ADR-0003 row format, ADR-0007).
 
+mod backup;
 pub mod catalog;
 mod changes;
 mod commit;
@@ -40,6 +41,7 @@ pub mod telemetry;
 mod timestamp;
 mod txn;
 
+pub use backup::{BackupChunks, Restoring};
 pub use changes::{ChangeEntry, ChangeRetention, ChangeWrite};
 pub use commit::{CommitRequest, CommitStats, Prior, WaitVisible};
 pub use engine::{Engine, FORMAT_VERSION};

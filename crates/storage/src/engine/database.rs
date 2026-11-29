@@ -690,12 +690,7 @@ impl Engine {
         budget: usize,
     ) -> Result<(Vec<u8>, Option<ExportCursor>)> {
         use fjall::Readable as _;
-        let last = self
-            .view_meta(view, LAST_COMMIT_TS_KEY)?
-            .as_deref()
-            .map(|v| decode_timestamp(v, "snapshot timestamp"))
-            .transpose()?
-            .ok_or(Error::CorruptMeta("snapshot view lacks a timestamp"))?;
+        let last = self.view_last_commit(view)?;
         let mut out = Vec::new();
         if !cursor.started {
             out.extend_from_slice(snapshot::MAGIC);
@@ -919,6 +914,16 @@ impl Engine {
                 Err(error)
             }
         }
+    }
+
+    /// Return the last commit timestamp `view` sees: the timestamp a
+    /// snapshot exported from it is consistent at.
+    pub(crate) fn view_last_commit(&self, view: &fjall::Snapshot) -> Result<Timestamp> {
+        self.view_meta(view, LAST_COMMIT_TS_KEY)?
+            .as_deref()
+            .map(|v| decode_timestamp(v, "snapshot timestamp"))
+            .transpose()?
+            .ok_or(Error::CorruptMeta("snapshot view lacks a timestamp"))
     }
 
     /// Return the `meta` entry at `key` as `view` sees it.
