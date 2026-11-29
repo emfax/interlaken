@@ -253,6 +253,43 @@ async fn collection_deletes_objects() {
     );
 }
 
+/// Return the keys of every object in `store`.
+async fn keys(store: &dyn interlaken_engine::object_store::ObjectStore) -> Vec<String> {
+    use futures::TryStreamExt as _;
+    let listed: Vec<_> = store.list(None).try_collect().await.unwrap();
+    listed.into_iter().map(|m| m.location.to_string()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Assert a store the host built itself holds a namespace's content: it
+/// is written, read and collected through that store.
+async fn hosts_can_supply_their_own_store() {
+    use std::sync::Arc;
+
+    use interlaken_engine::object_store::memory::InMemory;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(InMemory::new());
+    let engine = database(
+        dir.path(),
+        vec![ObjectStoreConfig::custom("mine", store.clone())],
+    )
+    .await;
+    let mut root = session(&engine);
+    enable(&mut root, "app", FileStore::Object("mine".into())).await;
+    let content = pattern(CHUNK_SIZE + 7);
+    let mut fs = root.files("app").await.unwrap();
+    assert_eq!(fs.write("/big", &content).await.unwrap().chunks.len(), 2);
+    let stored = keys(store.as_ref()).await;
+    assert_eq!(stored.len(), 2, "one object per chunk: {stored:?}");
+    assert!(stored.iter().all(|k| k.starts_with("app/")), "{stored:?}");
+    assert!(fs.read("/big").await.unwrap() == content);
+
+    fs.remove("/big").await.unwrap();
+    let collected = engine.collect_files(Duration::ZERO).await.unwrap();
+    assert_eq!(collected.objects, 2);
+    assert!(keys(store.as_ref()).await.is_empty(), "collected through the store");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 /// Assert files work against a real S3-compatible service, when the
 /// environment names one; otherwise the test does nothing.

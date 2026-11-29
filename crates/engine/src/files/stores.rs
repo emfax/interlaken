@@ -40,7 +40,37 @@ pub enum ObjectStoreLocation {
     /// A directory, such as a mounted network file system, shared by every
     /// node that uses the store.
     Directory(std::path::PathBuf),
+    /// A store the host built itself, for example one that wraps another
+    /// with encryption, a cache or mirroring. The database still records
+    /// only the store's name.
+    #[cfg(feature = "object-store")]
+    Custom(CustomStore),
 }
+
+/// An object store the host supplies. Two compare equal only if they are
+/// the same store.
+#[cfg(feature = "object-store")]
+#[derive(Clone)]
+pub struct CustomStore(pub Arc<dyn object_store::ObjectStore>);
+
+#[cfg(feature = "object-store")]
+impl std::fmt::Debug for CustomStore {
+    /// Show the store's own description.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CustomStore({})", self.0)
+    }
+}
+
+#[cfg(feature = "object-store")]
+impl PartialEq for CustomStore {
+    /// Return `true` if both are the same store.
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[cfg(feature = "object-store")]
+impl Eq for CustomStore {}
 
 /// A named object store a node can reach.
 ///
@@ -80,6 +110,17 @@ impl ObjectStoreConfig {
         Self {
             name: name.into(),
             location: ObjectStoreLocation::Directory(path.into()),
+        }
+    }
+
+    /// Construct the configuration of a store named `name` that the host
+    /// built itself.
+    #[cfg(feature = "object-store")]
+    #[must_use]
+    pub fn custom(name: impl Into<String>, store: Arc<dyn object_store::ObjectStore>) -> Self {
+        Self {
+            name: name.into(),
+            location: ObjectStoreLocation::Custom(CustomStore(store)),
         }
     }
 
@@ -233,6 +274,7 @@ impl FileStores {
                         .map_err(|e| store_error(name, &e))?,
                 )
             }
+            ObjectStoreLocation::Custom(store) => Arc::clone(&store.0),
         };
         clients.insert(name.to_owned(), Arc::clone(&client));
         Ok(client)
