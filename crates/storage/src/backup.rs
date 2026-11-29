@@ -15,10 +15,14 @@
 //!   checks the snapshot ended properly and switches to it atomically. The
 //!   directory then opens as a single-node database, or bootstraps a new
 //!   cluster: it carries no replica state of the source.
+//! - **[`Restoring::finish_into`]** keeps the restored database open to
+//!   [`Restored::replay`] archived log entries onto it, up to a commit
+//!   timestamp, for point-in-time recovery, before it is closed.
 
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::commit::LogEntry;
 use crate::engine::{Engine, ExportCursor, Staging};
 use crate::pool::StoragePool;
 use crate::{Error, FjallStorage, Result, StorageOptions, Timestamp};
@@ -126,16 +130,110 @@ impl Restoring {
     /// # Errors
     ///
     /// Returns [`Error::CorruptMeta`] if it ended early, or a storage error.
-    pub async fn finish(mut self) -> Result<Timestamp> {
+    pub async fn finish(self) -> Result<Timestamp> {
+        self.finish_into().await?.close().await
+    }
+
+    /// Check the backup ended properly and switch the new database to it,
+    /// keeping it open to replay archived log entries onto
+    /// ([`Restored::replay`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CorruptMeta`] if it ended early, or a storage error.
+    pub async fn finish_into(mut self) -> Result<Restored> {
         let staging = self.take()?;
-        self.storage
+        let last = self
+            .storage
             .shared
             .pool
             .run(move |engine: &Engine| {
                 let staged = engine.finish_staging(staging)?;
                 engine.switch_to(staged)
             })
-            .await?
+            .await??;
+        Ok(Restored {
+            storage: self.storage,
+            last,
+        })
+    }
+}
+
+/// A restored database, still closed to everything but replay
+/// ([`Restoring::finish_into`]).
+pub struct Restored {
+    /// The database.
+    storage: FjallStorage,
+    /// The last commit it holds.
+    last: Timestamp,
+}
+
+impl std::fmt::Debug for Restored {
+    /// Render its last commit.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Restored")
+            .field("last", &self.last)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Restored {
+    /// Return the last commit the database holds.
+    #[must_use]
+    pub fn last_commit(&self) -> Timestamp {
+        self.last
+    }
+
+    /// Apply the transactions of `batch`, an archived log entry's commit
+    /// group (`interlaken_replication::archive`), that are newer than the
+    /// database's last commit and at or before `until`. Entries must come
+    /// in log order: an entry whose first transaction is past the next
+    /// commit expected is a gap, and is refused. Returns the last commit
+    /// now held; once it reaches `until`, later entries change nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CorruptMeta`] for a malformed entry or a gap, or a
+    /// storage error.
+    pub async fn replay(&mut self, batch: Vec<u8>, until: Timestamp) -> Result<Timestamp> {
+        let entry = LogEntry::decode(&batch)?;
+        let last = self.last;
+        if last >= until || entry.last_ts() <= last {
+            return Ok(last);
+        }
+        if entry.first_ts
+            > last
+                .successor()
+                .ok_or(Error::CorruptMeta("timestamps exhausted"))?
+        {
+            return Err(Error::CorruptMeta(
+                "the archived log has a gap after the backup",
+            ));
+        }
+        let applied = entry.last_ts().min(until);
+        self.storage
+            .shared
+            .pool
+            .run(move |engine: &Engine| {
+                let versions = entry
+                    .versions()
+                    .filter(|(ts, _)| *ts > last && *ts <= applied)
+                    .map(|(ts, w)| (ts, &w.key[..], w.value.as_deref()));
+                engine.apply_versions(versions, Some(applied), &[], &[])
+            })
+            .await??;
+        self.last = applied;
+        Ok(applied)
+    }
+
+    /// Sync and close the database. Returns the last commit it holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error.
+    pub async fn close(self) -> Result<Timestamp> {
+        self.storage.shared.pool.run(Engine::persist).await??;
+        Ok(self.last)
     }
 }
 

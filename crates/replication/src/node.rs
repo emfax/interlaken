@@ -50,6 +50,11 @@ pub struct ReplicaConfig {
     pub logs_kept: u64,
     /// Roughly how many bytes each snapshot chunk sent to another replica holds.
     pub snapshot_chunk_bytes: usize,
+    /// Keep log entries an embedder hasn't archived yet (ADR-0037,
+    /// "Archiving"): purging stops at this replica's archive floor unless
+    /// that would keep more than this many entries, when it purges anyway
+    /// and records a gap. `None`, the default, purges as snapshots allow.
+    pub archive_backlog: Option<u64>,
 }
 
 impl ReplicaConfig {
@@ -69,6 +74,7 @@ impl ReplicaConfig {
             snapshot_every: 10_000,
             logs_kept: 1_000,
             snapshot_chunk_bytes: SNAPSHOT_CHUNK_BYTES,
+            archive_backlog: None,
         }
     }
 }
@@ -96,6 +102,8 @@ pub struct ReplicaNode<T: Transport> {
     timeout: Duration,
     /// How long to wait between attempts to reach a leader.
     retry: Duration,
+    /// The most unarchived log entries purging keeps, if archiving.
+    archive_backlog: Option<u64>,
 }
 
 /// A replica's view of the cluster (ADR-0037 phase 4).
@@ -236,7 +244,7 @@ impl<T: Transport> ReplicaNode<T> {
             config.id,
             Arc::new(raft_config),
             NetworkFactory::new(Arc::clone(&transport), config.snapshot_chunk_bytes),
-            LogStore::new(replica.clone(), sync),
+            LogStore::new(replica.clone(), sync).with_archive_backlog(config.archive_backlog),
             StateMachine::new(replica.clone(), applied_tx),
         )
         .await
@@ -252,7 +260,18 @@ impl<T: Transport> ReplicaNode<T> {
             commit,
             timeout: config.commit.timeout,
             retry: config.commit.retry,
+            archive_backlog: config.archive_backlog,
         })
+    }
+
+    /// Return storage's side of the replica.
+    pub(crate) fn replica(&self) -> &Replica {
+        &self.replica
+    }
+
+    /// Return the most unarchived log entries purging keeps, if archiving.
+    pub(crate) fn archive_backlog(&self) -> Option<u64> {
+        self.archive_backlog
     }
 
     /// Return this node's ID.

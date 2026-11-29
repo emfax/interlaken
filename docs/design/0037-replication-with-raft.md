@@ -444,6 +444,23 @@ These give ADR-0036's cost model and capacity planning their numbers:
 
       These passed 10 consecutive runs.
 
+### Archiving
+
+Embedders archive the committed log for point-in-time recovery (Terbo ADR-0022 phase 2). This came after the phases.
+
+- **Reading:** `ReplicaNode::archive_entries(from, max_bytes)` returns committed entries in order, each with its commit group as the storage layer encodes it, opaque to the embedder, or none for blank and membership entries.
+  - **Not in the commit path:** it reads the stored log, up to the last applied entry.
+  - **Refusals:** it refuses a start this replica's log doesn't hold, purged or before the replica joined from a snapshot.
+  - **Status:** `archive_status()` reports the floor, any gap, where the log starts (`purged`) and what is applied.
+- **The floor:** with `ReplicaConfig::archive_backlog` set, purging stops at this replica's archive floor, a `meta` entry raised by `set_archive_floor` and never lowered. Raising it allows the next snapshot's purge to go that far.
+  - **Each member's floor is its own,** because members purge their own logs. The embedder sets it on every member: Terbo replicates the archived position and each node sets its own.
+- **The bound:** if staying at the floor would keep more than the backlog, purging goes ahead and records a gap at the first entry purged unarchived, so a stalled archive can't fill the disk. `reset_archive(floor)` restarts after the embedder takes a fresh base backup.
+- **Replay:** `Restored::replay` applies archived entries to a restored backup up to a commit timestamp (ADR-0038, "Backups").
+- *Testing:* `crates/engine/tests/backups.rs`, on a three-member cluster:
+  - **Point-in-time restore:** a follower's backup plus its archived entries restores exactly the data as of a commit in the middle (30 of 40 rows, at that very timestamp) and as of the end. An archive missing an entry is refused.
+  - **The floor:** purging stops at the floor and never goes below it, and purged entries can't be read.
+  - **The bound:** a backlog over the bound purges anyway, records the gap at the first unarchived entry, and a reset clears it.
+
 ## Consequences
 
 ### Positive

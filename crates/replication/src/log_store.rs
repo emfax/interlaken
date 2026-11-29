@@ -5,6 +5,10 @@
 //! in `meta`. Raft is correct only if the vote and appended entries are
 //! durable before this node answers, so under `Durability::Sync` both are
 //! synced before they are acknowledged.
+//!
+//! With an archive backlog configured ([`crate::archive`]), purging keeps
+//! entries past this replica's archive floor, unless that would keep more
+//! than the backlog: then it purges as asked and records a gap.
 
 use std::fmt::Debug;
 use std::ops::{Bound, RangeBounds};
@@ -17,7 +21,7 @@ use crate::types::{Entry, LogId, TypeConfig, Vote, decode, encode, io};
 /// The `meta` key of the vote.
 const VOTE: &[u8] = b"raft_vote";
 /// The `meta` key of the last purged log ID.
-const PURGED: &[u8] = b"raft_purged";
+pub(crate) const PURGED: &[u8] = b"raft_purged";
 /// The `meta` key of the committed log ID.
 const COMMITTED: &[u8] = b"raft_committed";
 
@@ -28,13 +32,64 @@ pub struct LogStore {
     replica: Replica,
     /// Whether appends and votes are synced before they are acknowledged.
     sync: bool,
+    /// The most unarchived entries purging keeps, if archiving.
+    archive_backlog: Option<u64>,
 }
 
 impl LogStore {
     /// Keep the log in `replica`'s storage, syncing votes and appends if `sync`.
     #[must_use]
     pub fn new(replica: Replica, sync: bool) -> Self {
-        Self { replica, sync }
+        Self {
+            replica,
+            sync,
+            archive_backlog: None,
+        }
+    }
+
+    /// Keep entries past the archive floor, up to `backlog` of them.
+    #[must_use]
+    pub fn with_archive_backlog(mut self, backlog: Option<u64>) -> Self {
+        self.archive_backlog = backlog;
+        self
+    }
+
+    /// Return how far purging may go when asked to purge up to `log_id`:
+    /// all the way without archiving; otherwise up to the archive floor,
+    /// unless the backlog past it is too long, which is recorded as a gap.
+    /// `None` keeps everything.
+    async fn purge_limit(&self, log_id: LogId) -> std::io::Result<Option<LogId>> {
+        let Some(backlog) = self.archive_backlog else {
+            return Ok(Some(log_id));
+        };
+        let floor: u64 = self.read(crate::archive::FLOOR).await?.unwrap_or(0);
+        if log_id.index() <= floor {
+            return Ok(Some(log_id));
+        }
+        if log_id.index() - floor > backlog {
+            if self
+                .read::<u64>(crate::archive::GAP)
+                .await?
+                .is_none_or(|gap| gap == 0)
+            {
+                self.write(crate::archive::GAP, &floor.saturating_add(1), self.sync)
+                    .await?;
+            }
+            tracing::warn!(
+                floor,
+                purge_to = log_id.index(),
+                backlog,
+                "the archive fell too far behind; purging unarchived log entries"
+            );
+            return Ok(Some(log_id));
+        }
+        // Keep everything past the floor: purge up to the floor's entry.
+        let entry = self.replica.log_range(floor, floor + 1).await.map_err(io)?;
+        Ok(entry
+            .first()
+            .map(|(_, bytes)| decode::<Entry>(bytes))
+            .transpose()?
+            .map(|e| e.log_id))
     }
 
     /// Read and decode the `meta` entry at `key`, if present.
@@ -179,6 +234,16 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     /// record, so everything is synced first: purged entries can't be
     /// applied again.
     async fn purge(&mut self, log_id: LogId) -> Result<(), std::io::Error> {
+        let Some(log_id) = self.purge_limit(log_id).await? else {
+            return Ok(());
+        };
+        if self
+            .read::<LogId>(PURGED)
+            .await?
+            .is_some_and(|p| p.index() >= log_id.index())
+        {
+            return Ok(());
+        }
         self.replica.persist().await.map_err(io)?;
         self.write(PURGED, &log_id, self.sync).await?;
         self.replica

@@ -200,3 +200,249 @@ async fn restores_bootstrap_clusters() {
     let status = member.cluster_status().unwrap();
     assert_eq!(status.voters, vec![1], "a new cluster of its own");
 }
+
+/// Members of an archiving cluster, built for these tests.
+#[cfg(feature = "cluster")]
+mod archiving {
+    use std::time::Duration;
+
+    use interlaken_engine::Engine;
+    use interlaken_net::{ClusterConfig, DEFAULT_SERVER_NAME, TlsConfig};
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
+    use super::support::session::{admin, options, session};
+
+    /// Return TLS configurations for `count` nodes, signed by a new CA.
+    fn certificates(count: usize) -> Vec<TlsConfig> {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = params.self_signed(&key).unwrap().pem();
+        let issuer = Issuer::new(params, key);
+        (0..count)
+            .map(|_| {
+                let key = KeyPair::generate().unwrap();
+                let cert = CertificateParams::new(vec![DEFAULT_SERVER_NAME.to_owned()])
+                    .unwrap()
+                    .signed_by(&key, &issuer)
+                    .unwrap();
+                TlsConfig::new(
+                    ca.clone().into_bytes(),
+                    cert.pem().into_bytes(),
+                    key.serialize_pem().into_bytes(),
+                )
+            })
+            .collect()
+    }
+
+    /// Return a three-member cluster under `dir` that keeps up to
+    /// `backlog` unarchived entries and snapshots every 20 entries keeping
+    /// none, so purging is tested; members 1 to 3, member 1 bootstrapped.
+    pub async fn cluster(dir: &std::path::Path, backlog: u64) -> Vec<Engine> {
+        let mut members = Vec::new();
+        for (id, tls) in (1..=3).zip(certificates(3)) {
+            let mut config = ClusterConfig::new(id, "127.0.0.1:0".parse().unwrap(), tls);
+            config.bootstrap = id == 1;
+            config.replica.heartbeat = Duration::from_millis(100);
+            config.replica.election_min = Duration::from_millis(500);
+            config.replica.election_max = Duration::from_millis(1000);
+            config.replica.snapshot_every = 20;
+            config.replica.logs_kept = 0;
+            config.replica.archive_backlog = Some(backlog);
+            let path = dir.join(format!("node{id}"));
+            std::fs::create_dir_all(&path).unwrap();
+            let admin = admin();
+            members.push(
+                Engine::open_cluster(&path, options(), config, (id == 1).then_some(&admin))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut root = session(&members[0], admin());
+        for id in [2, 3] {
+            let addr = members[id as usize - 1]
+                .cluster()
+                .unwrap()
+                .local_addr()
+                .to_string();
+            root.add_member(id, &addr).await.unwrap();
+        }
+        members
+    }
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// Assert a follower's backup plus the entries it archives restores the
+/// data as of any commit after the backup, an archive missing an entry is
+/// refused, and purging keeps entries past the archive floor.
+async fn archived_logs_restore_to_a_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let members = archiving::cluster(dir.path(), 1_000_000).await;
+    let leader = &members[0];
+    let mut root = session(leader, admin());
+    root.create_table(&table("items", &[("id", "int8"), ("v", "text")], &["id"]))
+        .await
+        .unwrap();
+    insert(leader, 0, 10).await;
+    let follower = &members[2];
+    follower
+        .wait_visible(leader.visible_ts(), std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    let mut backup = follower.backup(1 << 20).await.unwrap();
+    let mut chunks = Vec::new();
+    while let Some(chunk) = backup.next().await.unwrap() {
+        chunks.push(chunk);
+    }
+    insert(leader, 10, 30).await;
+    let middle = leader.visible_ts();
+    insert(leader, 30, 40).await;
+    follower
+        .wait_visible(leader.visible_ts(), std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    // The follower archives everything it applied; nothing was purged, the
+    // floor being 0.
+    let node = follower.cluster().unwrap().node();
+    let status = node.archive_status().await.unwrap();
+    assert!(status.enabled && status.gap.is_none(), "{status:?}");
+    let entries = node
+        .archive_entries(status.purged + 1, usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        entries.last().unwrap().index >= status.applied,
+        "everything applied, and maybe a heartbeat more"
+    );
+    let batches: Vec<Vec<u8>> = entries.iter().filter_map(|e| e.batch.clone()).collect();
+
+    // Restored to `middle`: the 10 rows backed up and the 20 after them.
+    let restore_to = |name: &str, batches: Vec<Vec<u8>>, until| {
+        let path = dir.path().join(name);
+        let chunks = chunks.clone();
+        async move {
+            let mut restoring = Engine::begin_restore(&path, &options())?;
+            for chunk in chunks {
+                restoring.push(chunk).await?;
+            }
+            let mut restored = restoring.finish_into().await?;
+            for batch in batches {
+                restored.replay(batch, until).await?;
+            }
+            restored.close().await?;
+            Engine::open(&path, options()).await
+        }
+    };
+    let at_middle = restore_to("middle", batches.clone(), middle).await.unwrap();
+    assert_eq!(count(&at_middle).await, 30, "as of the commit asked for");
+    assert_eq!(at_middle.visible_ts(), middle);
+    drop(at_middle);
+    let at_end = restore_to(
+        "end",
+        batches.clone(),
+        interlaken_engine::CommitTs::from_raw(u64::MAX),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count(&at_end).await, 40, "everything archived");
+    drop(at_end);
+    // An archive missing an entry after the backup is refused.
+    let data: Vec<usize> = batches.iter().enumerate().map(|(i, _)| i).collect();
+    let mut holed = batches.clone();
+    holed.remove(data[data.len() - 5]);
+    assert!(
+        restore_to(
+            "holed",
+            holed,
+            interlaken_engine::CommitTs::from_raw(u64::MAX)
+        )
+        .await
+        .is_err(),
+        "a gap"
+    );
+
+    // Purging stops at the floor.
+    let before = node.archive_status().await.unwrap().purged;
+    let floor = before + 5;
+    node.set_archive_floor(floor).await.unwrap();
+    // Raising the floor allows purging; the next snapshot (every 20
+    // entries here) purges, in the background.
+    insert(leader, 100, 125).await;
+    let mut status = node.archive_status().await.unwrap();
+    for _ in 0..100 {
+        if status.purged > before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        status = node.archive_status().await.unwrap();
+    }
+    assert_eq!(
+        (status.floor, status.purged, status.gap),
+        (floor, floor, None),
+        "{status:?}"
+    );
+    node.set_archive_floor(floor - 2).await.unwrap();
+    assert_eq!(
+        node.archive_status().await.unwrap().floor,
+        floor,
+        "a floor never goes down"
+    );
+    assert!(
+        node.archive_entries(floor - 1, usize::MAX).await.is_err(),
+        "purged entries can't be read"
+    );
+    assert_eq!(
+        node.archive_entries(floor + 1, usize::MAX)
+            .await
+            .unwrap()
+            .first()
+            .unwrap()
+            .index,
+        floor + 1
+    );
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// Assert an archive further behind than the backlog doesn't stop purging:
+/// the gap is recorded, and resetting the archive forgets it.
+async fn archive_backlogs_are_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let members = archiving::cluster(dir.path(), 5).await;
+    let leader = &members[0];
+    let mut root = session(leader, admin());
+    root.create_table(&table("items", &[("id", "int8"), ("v", "text")], &["id"]))
+        .await
+        .unwrap();
+    insert(leader, 0, 30).await;
+    let follower = &members[2];
+    follower
+        .wait_visible(leader.visible_ts(), std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    let node = follower.cluster().unwrap().node();
+    node.compact().await.unwrap();
+    let mut status = node.archive_status().await.unwrap();
+    for _ in 0..100 {
+        if status.gap.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        status = node.archive_status().await.unwrap();
+    }
+    assert_eq!(
+        status.gap,
+        Some(1),
+        "purged past an archive at floor 0: {status:?}"
+    );
+    assert!(status.purged > 5, "{status:?}");
+    node.reset_archive(status.purged).await.unwrap();
+    let status = node.archive_status().await.unwrap();
+    assert_eq!(
+        (status.floor, status.gap),
+        (status.purged, None),
+        "{status:?}"
+    );
+}

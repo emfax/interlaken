@@ -238,6 +238,7 @@ Embedders back a database up with the same snapshot format. This came after the 
   - **Into an empty directory only:** it creates a database there and refuses a directory with anything in it.
   - **Staging:** chunks are staged as an install receives them, decoded and checked. `Restoring::finish` checks the trailer and switches to the generation in one synced batch, then closes the database.
   - **Opening:** the directory opens with `Engine::open`, or bootstraps a new cluster with `Engine::open_cluster`; with no replica state, the restored node starts a cluster of its own. An unfinished restore leaves a database that never switched to the backup, to be removed.
+  - **Replay:** `Restoring::finish_into` switches to the backup and keeps the database open as `Restored`. `Restored::replay` then applies archived log entries (ADR-0037, "Archiving") in order: only transactions newer than the backup and at or before a target commit timestamp, splitting an entry if it straddles the target. An entry whose first transaction isn't the next commit expected is a gap and is refused. `Restored::close` syncs and closes.
 - *Testing:* `crates/engine/tests/backups.rs`:
   - **Concurrent writes:** a backup taken while another task commits 200 rows holds exactly the 500 rows at its timestamp, and the writes all commit.
   - **The restore** opens with its rows and a 3 MiB file and takes writes, and the same backup bootstraps a one-voter cluster that commits through Raft.

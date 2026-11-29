@@ -9,6 +9,7 @@
 //! Replicas talk through a [`Transport`]. [`MemoryNetwork`] connects
 //! replicas in one process, for tests.
 
+pub mod archive;
 pub mod commit;
 pub mod log_store;
 pub mod network;

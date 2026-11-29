@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-pub use interlaken_storage::{BackupChunks, Restoring};
+pub use interlaken_storage::{BackupChunks, Restored, Restoring};
 
 use crate::{Engine, EngineError, EngineOptions};
 

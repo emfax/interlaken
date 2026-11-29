@@ -41,7 +41,7 @@ pub mod telemetry;
 mod timestamp;
 mod txn;
 
-pub use backup::{BackupChunks, Restoring};
+pub use backup::{BackupChunks, Restored, Restoring};
 pub use changes::{ChangeEntry, ChangeRetention, ChangeWrite};
 pub use commit::{CommitRequest, CommitStats, Prior, WaitVisible};
 pub use engine::{Engine, FORMAT_VERSION};
