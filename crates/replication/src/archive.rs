@@ -24,7 +24,7 @@ use interlaken_storage::{Error, Result};
 
 use crate::ReplicaNode;
 use crate::transport::Transport;
-use crate::types::{Entry, LogId, decode, encode};
+use crate::types::{Entry, decode, encode};
 
 /// The `meta` key of this replica's archive floor.
 pub(crate) const FLOOR: &[u8] = b"raft_archive_floor";
@@ -83,9 +83,10 @@ impl<T: Transport> ReplicaNode<T> {
     ///
     /// Returns a storage error.
     pub async fn archive_status(&self) -> Result<ArchiveStatus> {
-        let purged: Option<LogId> = self.archive_meta(crate::log_store::PURGED).await?;
         let applied = self.status().applied_index.unwrap_or(0);
-        // A log that began with a snapshot starts past what was purged.
+        // What is on disk counts: Raft's purge may be ahead of it (entries
+        // kept for the archive), and a log that began with a snapshot starts
+        // past entries it never had.
         let first = self
             .replica()
             .log_bounds()
@@ -95,9 +96,7 @@ impl<T: Transport> ReplicaNode<T> {
             enabled: self.archive_backlog().is_some(),
             floor: self.archive_meta(FLOOR).await?.unwrap_or(0),
             gap: self.archive_meta::<u64>(GAP).await?.filter(|g| *g > 0),
-            purged: purged
-                .map_or(0, |id| id.index())
-                .max(first.saturating_sub(1)),
+            purged: first.saturating_sub(1),
             applied,
         })
     }

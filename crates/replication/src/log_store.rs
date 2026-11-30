@@ -6,9 +6,10 @@
 //! durable before this node answers, so under `Durability::Sync` both are
 //! synced before they are acknowledged.
 //!
-//! With an archive backlog configured ([`crate::archive`]), purging keeps
-//! entries past this replica's archive floor, unless that would keep more
-//! than the backlog: then it purges as asked and records a gap.
+//! With an archive backlog configured ([`crate::archive`]), purging still
+//! records what Raft asked to purge, but leaves the entries past this
+//! replica's archive floor on disk for the archive, unless that would keep
+//! more than the backlog: then it removes them too and records a gap.
 
 use std::fmt::Debug;
 use std::ops::{Bound, RangeBounds};
@@ -21,7 +22,7 @@ use crate::types::{Entry, LogId, TypeConfig, Vote, decode, encode, io};
 /// The `meta` key of the vote.
 const VOTE: &[u8] = b"raft_vote";
 /// The `meta` key of the last purged log ID.
-pub(crate) const PURGED: &[u8] = b"raft_purged";
+const PURGED: &[u8] = b"raft_purged";
 /// The `meta` key of the committed log ID.
 const COMMITTED: &[u8] = b"raft_committed";
 
@@ -54,17 +55,17 @@ impl LogStore {
         self
     }
 
-    /// Return how far purging may go when asked to purge up to `log_id`:
-    /// all the way without archiving; otherwise up to the archive floor,
-    /// unless the backlog past it is too long, which is recorded as a gap.
-    /// `None` keeps everything.
-    async fn purge_limit(&self, log_id: LogId) -> std::io::Result<Option<LogId>> {
+    /// Return the last index purging may physically remove when asked to
+    /// purge up to `log_id`: all of it without archiving; otherwise up to
+    /// the archive floor, unless the backlog past it is too long, which is
+    /// recorded as a gap.
+    async fn removable(&self, log_id: LogId) -> std::io::Result<u64> {
         let Some(backlog) = self.archive_backlog else {
-            return Ok(Some(log_id));
+            return Ok(log_id.index());
         };
         let floor: u64 = self.read(crate::archive::FLOOR).await?.unwrap_or(0);
         if log_id.index() <= floor {
-            return Ok(Some(log_id));
+            return Ok(log_id.index());
         }
         if log_id.index() - floor > backlog {
             if self
@@ -81,15 +82,9 @@ impl LogStore {
                 backlog,
                 "the archive fell too far behind; purging unarchived log entries"
             );
-            return Ok(Some(log_id));
+            return Ok(log_id.index());
         }
-        // Keep everything past the floor: purge up to the floor's entry.
-        let entry = self.replica.log_range(floor, floor + 1).await.map_err(io)?;
-        Ok(entry
-            .first()
-            .map(|(_, bytes)| decode::<Entry>(bytes))
-            .transpose()?
-            .map(|e| e.log_id))
+        Ok(floor)
     }
 
     /// Read and decode the `meta` entry at `key`, if present.
@@ -234,20 +229,13 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     /// record, so everything is synced first: purged entries can't be
     /// applied again.
     async fn purge(&mut self, log_id: LogId) -> Result<(), std::io::Error> {
-        let Some(log_id) = self.purge_limit(log_id).await? else {
-            return Ok(());
-        };
-        if self
-            .read::<LogId>(PURGED)
-            .await?
-            .is_some_and(|p| p.index() >= log_id.index())
-        {
-            return Ok(());
-        }
+        // Raft's view is always what it asked for; with archiving, entries
+        // past the floor stay on disk for the archive, unread by Raft.
+        let removable = self.removable(log_id).await?;
         self.replica.persist().await.map_err(io)?;
         self.write(PURGED, &log_id, self.sync).await?;
         self.replica
-            .log_remove(0, log_id.index() + 1, false)
+            .log_remove(0, removable + 1, false)
             .await
             .map_err(io)
     }

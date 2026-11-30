@@ -452,7 +452,8 @@ Embedders archive the committed log for point-in-time recovery (Terbo ADR-0022 p
   - **Not in the commit path:** it reads the stored log, up to the last applied entry.
   - **Refusals:** it refuses a start this replica's log doesn't hold, purged or before the replica joined from a snapshot.
   - **Status:** `archive_status()` reports the floor, any gap, where the log starts (`purged`) and what is applied.
-- **The floor:** with `ReplicaConfig::archive_backlog` set, purging stops at this replica's archive floor, a `meta` entry raised by `set_archive_floor` and never lowered. Raising it allows the next snapshot's purge to go that far.
+- **The floor:** with `ReplicaConfig::archive_backlog` set, purging leaves entries past this replica's archive floor on disk. The floor is a `meta` entry raised by `set_archive_floor` and never lowered, and raising it lets the next snapshot's purge remove up to it.
+  - **Raft's record still says what it asked to purge.** Holding the record back too broke restarts: a member that had joined from a snapshot then reopened looking for entries it never had. Raft doesn't read below its record, and the archive judges what's held by the entries on disk.
   - **Each member's floor is its own,** because members purge their own logs. The embedder sets it on every member: Terbo replicates the archived position and each node sets its own.
 - **The bound:** if staying at the floor would keep more than the backlog, purging goes ahead and records a gap at the first entry purged unarchived, so a stalled archive can't fill the disk. `reset_archive(floor)` restarts after the embedder takes a fresh base backup.
 - **Replay:** `Restored::replay` applies archived entries to a restored backup up to a commit timestamp (ADR-0038, "Backups").
@@ -460,6 +461,7 @@ Embedders archive the committed log for point-in-time recovery (Terbo ADR-0022 p
   - **Point-in-time restore:** a follower's backup plus its archived entries restores exactly the data as of a commit in the middle (30 of 40 rows, at that very timestamp) and as of the end. An archive missing an entry is refused.
   - **The floor:** purging stops at the floor and never goes below it, and purged entries can't be read.
   - **The bound:** a backlog over the bound purges anyway, records the gap at the first unarchived entry, and a reset clears it.
+  - **Restart:** a member that joined from a snapshot, with its purges held back, restarts and catches up. This failed before the fix above with "log entry not found".
 
 ## Consequences
 

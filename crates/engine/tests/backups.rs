@@ -239,7 +239,18 @@ mod archiving {
     /// `backlog` unarchived entries and snapshots every 20 entries keeping
     /// none, so purging is tested; members 1 to 3, member 1 bootstrapped.
     pub async fn cluster(dir: &std::path::Path, backlog: u64) -> Vec<Engine> {
+        let (members, _) = cluster_with_configs(dir, backlog).await;
+        members
+    }
+
+    /// As [`cluster`], also returning each member's configuration, to
+    /// reopen it.
+    pub async fn cluster_with_configs(
+        dir: &std::path::Path,
+        backlog: u64,
+    ) -> (Vec<Engine>, Vec<ClusterConfig>) {
         let mut members = Vec::new();
+        let mut configs = Vec::new();
         for (id, tls) in (1..=3).zip(certificates(3)) {
             let mut config = ClusterConfig::new(id, "127.0.0.1:0".parse().unwrap(), tls);
             config.bootstrap = id == 1;
@@ -252,6 +263,7 @@ mod archiving {
             let path = dir.join(format!("node{id}"));
             std::fs::create_dir_all(&path).unwrap();
             let admin = admin();
+            configs.push(config.clone());
             members.push(
                 Engine::open_cluster(&path, options(), config, (id == 1).then_some(&admin))
                     .await
@@ -267,7 +279,7 @@ mod archiving {
                 .to_string();
             root.add_member(id, &addr).await.unwrap();
         }
-        members
+        (members, configs)
     }
 }
 
@@ -304,9 +316,18 @@ async fn archived_logs_restore_to_a_commit() {
         .unwrap();
 
     // The follower archives everything it applied; nothing was purged, the
-    // floor being 0.
+    // floor being 0. Raft reports what it applied a moment after the data
+    // shows it: wait for that before reading.
     let node = follower.cluster().unwrap().node();
-    let status = node.archive_status().await.unwrap();
+    let target = leader.cluster_status().unwrap().applied_index.unwrap_or(0);
+    let mut status = node.archive_status().await.unwrap();
+    for _ in 0..100 {
+        if status.applied >= target {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        status = node.archive_status().await.unwrap();
+    }
     assert!(status.enabled && status.gap.is_none(), "{status:?}");
     let entries = node
         .archive_entries(status.purged + 1, usize::MAX)
@@ -445,4 +466,85 @@ async fn archive_backlogs_are_bounded() {
         (status.purged, None),
         "{status:?}"
     );
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// Assert a member whose purges the archive floor held back restarts and
+/// catches up: Raft's record of what it purged stays consistent with the
+/// log it reads, even for a member that joined from a snapshot.
+async fn held_back_members_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut members, configs) = archiving::cluster_with_configs(dir.path(), 1_000_000).await;
+    let leader = members[0].clone();
+    let mut root = session(&leader, admin());
+    root.create_table(&table("items", &[("id", "int8"), ("v", "text")], &["id"]))
+        .await
+        .unwrap();
+    // Snapshots every 20 entries ask to purge; the floor (0) holds it back.
+    insert(&leader, 0, 50).await;
+    members[2]
+        .wait_visible(leader.visible_ts(), std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    let held = members[2]
+        .cluster()
+        .unwrap()
+        .node()
+        .archive_status()
+        .await
+        .unwrap();
+    assert_eq!(held.floor, 0);
+    // Restart member 3 on the same address.
+    let address = members[2].cluster().unwrap().local_addr();
+    let third = members.pop().unwrap();
+    third.cluster().unwrap().shutdown().await;
+    drop(third);
+    let mut config = configs[2].clone();
+    config.listen = address;
+    // The old listener takes a moment to let go of the address.
+    let mut reopened = None;
+    for _ in 0..50 {
+        match Engine::open_cluster(dir.path().join("node3"), options(), config.clone(), None).await
+        {
+            Ok(engine) => {
+                reopened = Some(engine);
+                break;
+            }
+            Err(e) if e.to_string().contains("Address already in use") => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await
+            }
+            Err(e) => panic!("a held-back member restarts: {e}"),
+        }
+    }
+    let reopened = reopened.expect("the address frees up");
+    insert(&leader, 50, 55).await;
+    reopened
+        .wait_visible(leader.visible_ts(), std::time::Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert_eq!(count(&reopened).await, 55, "and catches up");
+    let status = reopened
+        .cluster()
+        .unwrap()
+        .node()
+        .archive_status()
+        .await
+        .unwrap();
+    assert!(
+        node_entries_readable(&reopened, status.purged + 1).await,
+        "{status:?}"
+    );
+}
+
+/// Return whether `engine`'s replica can read its log from `from`.
+#[cfg(feature = "cluster")]
+async fn node_entries_readable(engine: &Engine, from: u64) -> bool {
+    engine
+        .cluster()
+        .unwrap()
+        .node()
+        .archive_entries(from, usize::MAX)
+        .await
+        .is_ok()
 }
