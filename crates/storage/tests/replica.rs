@@ -399,3 +399,29 @@ async fn snapshot_installs_open_a_change_gap() {
             .is_empty()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Assert that when a proposal is rejected and later ones of the same
+/// proposer commit, validation still sees those not applied yet.
+async fn rejected_proposals_dont_hide_later_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, replica, captured) = open(dir.path());
+    let a = request(&storage, &captured, "a", "1").await;
+    let b = request(&storage, &captured, "b", "2").await;
+    let c = request(&storage, &captured, "c", "3").await;
+    let conflicting = request(&storage, &captured, "c", "4").await;
+    let mut proposer = replica.proposer();
+    let (_rejected, _) = proposer.propose(&[a]);
+    let (batch_b, _) = proposer.propose(&[b]);
+    let (batch_c, outcomes) = proposer.propose(&[c]);
+    assert_eq!(*outcomes[0].as_ref().unwrap(), Timestamp::from_raw(3));
+    replica.apply(batch_b, Vec::new()).await.unwrap();
+    let (none, outcomes) = proposer.propose(&[conflicting]);
+    assert!(none.is_none(), "c is outstanding");
+    assert_eq!(outcomes[0].as_ref().unwrap_err().sqlstate(), "40001");
+    replica.apply(batch_c, Vec::new()).await.unwrap();
+    assert_eq!(get(&storage, "a").await, None);
+    assert_eq!(get(&storage, "b").await.as_deref(), Some(&b"2"[..]));
+    assert_eq!(get(&storage, "c").await.as_deref(), Some(&b"3"[..]));
+    assert_eq!(replica.visible_ts(), Timestamp::from_raw(3));
+}

@@ -24,8 +24,15 @@
 //! validation sees every earlier write. If a proposal's outcome is lost,
 //! the leader stops proposing for the rest of its term: later proposals of
 //! that term might still commit, so their timestamps can't be reused.
+//!
+//! A proposal Raft rejects before appending it, because the leader's lease
+//! lapsed, surely never commits, and the leader may go on leading in the
+//! same term. It starts a new proposer once every earlier proposal of the
+//! term has settled: each was rejected, or committed and applied here. (A
+//! leader handing over leadership rejects proposals too, but its term ends:
+//! it steps down if the other node doesn't take over.)
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -33,7 +40,7 @@ use interlaken_storage::replica::{BarrierFuture, CommitFuture, CommitPath, Propo
 use interlaken_storage::{CommitRequest, Error, Result, Timestamp};
 use openraft::ServerState;
 use openraft::async_runtime::WatchReceiver;
-use openraft::error::ClientWriteError;
+use openraft::error::{ClientWriteError, ForwardReason};
 use openraft::impls::ProgressResponder;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep, timeout};
@@ -194,6 +201,7 @@ impl<T: Transport> RaftCommit<T> {
             replica,
             applied: applied.clone(),
             proposer: None,
+            outstanding: None,
             failed_term: Arc::new(AtomicU64::new(0)),
         };
         tokio::spawn(task.run(jobs));
@@ -385,8 +393,31 @@ struct ProposerTask {
     applied: watch::Receiver<u64>,
     /// The proposer, with the term it proposes in.
     proposer: Option<(u64, Proposer)>,
+    /// The latest proposer's proposals, with its term.
+    outstanding: Option<(u64, Arc<Outstanding>)>,
     /// The latest term in which a proposal's outcome was lost.
     failed_term: Arc<AtomicU64>,
+}
+
+/// What became of one proposer's proposals.
+#[derive(Default)]
+struct Outstanding {
+    /// Proposals whose outcome isn't known yet.
+    pending: AtomicUsize,
+    /// Whether one was rejected before it was appended.
+    rejected: AtomicBool,
+    /// The highest index one committed at.
+    committed: AtomicU64,
+}
+
+impl Outstanding {
+    /// Return whether every proposal was rejected, or committed at or
+    /// below `applied`.
+    fn settled(&self, applied: u64) -> bool {
+        // `pending` first: the rest is written before it falls.
+        self.pending.load(Ordering::Acquire) == 0
+            && self.committed.load(Ordering::Acquire) <= applied
+    }
 }
 
 impl ProposerTask {
@@ -416,8 +447,24 @@ impl ProposerTask {
             self.proposer = None;
             return None;
         }
+        if let Some((t, outstanding)) = &self.outstanding
+            && *t == term
+            && outstanding.rejected.load(Ordering::Acquire)
+        {
+            // Later proposals may have been validated against the rejected
+            // one, and have later timestamps: start again after them.
+            self.proposer = None;
+        }
         if self.proposer.as_ref().map(|(t, _)| *t) != Some(term) {
             self.proposer = None;
+            if let Some((t, outstanding)) = &self.outstanding
+                && *t == term
+                && (!outstanding.settled(*self.applied.borrow())
+                    // Again: an outcome may have been lost since.
+                    || self.failed_term.load(Ordering::Acquire) >= term)
+            {
+                return None;
+            }
             let applied_this_term = |m: &openraft::RaftMetrics<crate::types::TypeConfig>| {
                 m.current_term != term
                     || m.last_applied
@@ -434,6 +481,7 @@ impl ProposerTask {
                 return None;
             }
             self.proposer = Some((term, self.replica.proposer()));
+            self.outstanding = Some((term, Arc::default()));
         }
         self.proposer.as_mut().map(|(_, p)| p)
     }
@@ -462,6 +510,11 @@ impl ProposerTask {
         let span = tracing::info_span!("interlaken.raft.propose", transactions = requests.len());
         let proposed = std::time::Instant::now();
         let (responder, written) = ProgressResponder::complete_only();
+        let outstanding = match &self.outstanding {
+            Some((_, outstanding)) => Arc::clone(outstanding),
+            None => unreachable!("a proposer has its outstanding proposals"),
+        };
+        outstanding.pending.fetch_add(1, Ordering::AcqRel);
         if self
             .raft
             .client_write_ff(Batch(batch.to_vec()), Some(responder))
@@ -469,6 +522,7 @@ impl ProposerTask {
             .is_err()
         {
             self.failed_term.fetch_max(term, Ordering::AcqRel);
+            outstanding.pending.fetch_sub(1, Ordering::AcqRel);
             self.proposer = None;
             for (reply, outcome) in replies.into_iter().zip(outcomes) {
                 let failure = match outcome {
@@ -487,12 +541,21 @@ impl ProposerTask {
                 let result = match written.await {
                     Ok(Ok(response)) => {
                         let index = response.log_id.index();
+                        outstanding.committed.fetch_max(index, Ordering::AcqRel);
                         match timeout(wait, applied.wait_for(|&i| i >= index)).await {
                             Ok(Ok(_)) => Ok(index),
                             _ => Err(CommitError::Unknown(format!(
                                 "committed at index {index} but not applied in time"
                             ))),
                         }
+                    }
+                    Ok(Err(ClientWriteError::ForwardToLeader(forward)))
+                        if forward.reason == ForwardReason::LeaseExpired =>
+                    {
+                        // Rejected before it was appended by a node that
+                        // still leads: the term goes on.
+                        outstanding.rejected.store(true, Ordering::Release);
+                        Err(CommitError::NotLeader)
                     }
                     Ok(Err(ClientWriteError::ForwardToLeader(_))) => {
                         // Rejected before it was appended: it never commits.
@@ -508,6 +571,8 @@ impl ProposerTask {
                         Err(CommitError::Unknown("raft dropped the proposal".into()))
                     }
                 };
+                // After what `settled` and `ready` read, and before anyone retries.
+                outstanding.pending.fetch_sub(1, Ordering::AcqRel);
                 if result.is_ok() {
                     metrics::histogram!(telemetry::PROPOSAL_DURATION)
                         .record(proposed.elapsed().as_secs_f64());

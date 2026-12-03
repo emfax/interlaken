@@ -23,11 +23,13 @@
 //!
 //! A proposer records its proposals in the history as it makes them, so
 //! later requests are validated against them. Each batch carries an
-//! identifier, and applying an entry checks it against the oldest
-//! outstanding proposal: if it matches, the history already holds it;
-//! otherwise every outstanding proposal is a phantom that will never
-//! commit, from a leadership this replica lost, and is forgotten before the
-//! entry is recorded.
+//! identifier, and applying an entry looks for it among the outstanding
+//! proposals. If it's there, the history already holds it, and the
+//! proposals before it were rejected: entries apply in order. Their records
+//! stay until the next proposer, or the history's trimming, drops them, and
+//! can refuse a request that needn't be. Otherwise every outstanding
+//! proposal is a phantom that will never commit, from a leadership this
+//! replica lost, and is forgotten before the entry is recorded.
 //!
 //! The history must also outlive transactions running on other replicas,
 //! whose snapshots this replica can't see pinned: it keeps every commit
@@ -247,9 +249,11 @@ impl Replica {
             .await??;
         if let Some(entry) = entry {
             let mut validation = lock(&self.state.validation);
-            if validation.proposed.front() == Some(&entry.index) {
+            if let Some(at) = validation.proposed.iter().position(|id| *id == entry.index) {
                 // This replica proposed the entry and recorded it then.
-                validation.proposed.pop_front();
+                // Those before it were rejected, as entries apply in order;
+                // what they recorded can only refuse more than it must.
+                validation.proposed.drain(..=at);
             } else {
                 validation.forget_proposals(self.visible_ts());
                 for (writes, ts) in entry.txns.iter().zip(entry.first_ts.into_raw()..) {

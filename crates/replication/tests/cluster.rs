@@ -175,3 +175,73 @@ async fn a_minority_cannot_commit() {
         assert_eq!(cluster.get(id, "z", last).await.as_deref(), Some("after"));
     }
 }
+
+/// Lengthen the time without a leader before an election, so a leader's
+/// lease can lapse without one.
+fn slow_elections(config: &mut interlaken_replication::ReplicaConfig) {
+    config.election_min = std::time::Duration::from_millis(2000);
+    config.election_max = std::time::Duration::from_millis(2100);
+    config.commit.timeout = std::time::Duration::from_secs(6);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// Assert a leader whose lease lapses while it's asked to commit, but which
+/// keeps leading, commits again once it reaches a quorum.
+async fn a_lapsed_lease_doesnt_stop_the_term() {
+    let cluster = Cluster::start_with(3, slow_elections).await;
+    let leader = cluster.leader().await;
+    cluster.put(leader, "before", "1").await.unwrap();
+    let term = cluster.nodes[&leader].status().term;
+
+    // Begun first: beginning waits for a quorum.
+    let txn = cluster.nodes[&leader]
+        .storage()
+        .begin(TxnOptions::default())
+        .await
+        .unwrap();
+    txn.put(Bytes::from_static(b"during"), Bytes::from_static(b"2"))
+        .unwrap();
+
+    // Past the lease, which lasts as long as the longest election timeout;
+    // followers stand only after the lease and their own timeout.
+    cluster.network.partition(&[leader], &cluster.ids);
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let during = tokio::spawn(async move { txn.commit().await.map(|c| c.commit_ts.unwrap()) });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    cluster.network.heal();
+
+    let during = during.await.unwrap();
+    let after = cluster.put(leader, "after", "3").await;
+    assert_eq!(cluster.leader().await, leader, "it kept leading");
+    assert_eq!(
+        cluster.nodes[&leader].status().term,
+        term,
+        "in the same term"
+    );
+    let during = during.expect("the rejected commit is retried");
+    let after = after.expect("the leader commits again");
+    assert!(after > during);
+    for &id in &cluster.ids {
+        assert_eq!(cluster.get(id, "during", after).await.as_deref(), Some("2"));
+        assert_eq!(cluster.get(id, "after", after).await.as_deref(), Some("3"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// Assert a leader whose handover fails commits again afterwards.
+async fn a_failed_handover_doesnt_stop_commits() {
+    let cluster = Cluster::start(3).await;
+    let leader = cluster.leader().await;
+    cluster.put(leader, "before", "1").await.unwrap();
+    let to = cluster.follower(leader);
+    cluster.network.cut(leader, to);
+    let _ = cluster.nodes[&leader].transfer_leadership(to).await;
+    let _ = cluster.put(leader, "during", "2").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    cluster.network.heal();
+    let leader = cluster.leader().await;
+    let ts = cluster.put(leader, "after", "3").await.unwrap();
+    for &id in &cluster.ids {
+        assert_eq!(cluster.get(id, "after", ts).await.as_deref(), Some("3"));
+    }
+}
