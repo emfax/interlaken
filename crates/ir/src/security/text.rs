@@ -104,6 +104,16 @@ pub(crate) fn expr(sexp: &Sexp) -> Result<SecExpr> {
             let key = key(form.next("the key")?)?;
             SecExpr::Lit(SecValue::Entity(EntityUid { ty, key }))
         }
+        "date" => {
+            let text = form.next("the date")?;
+            match &text.kind {
+                SexpKind::Str(s) => SecExpr::Lit(SecValue::Date(
+                    crate::text::literal::parse_date(s)
+                        .ok_or_else(|| error(text, "expected a date such as \"2027-01-01\""))?,
+                )),
+                _ => return Err(error(text, "expected a date string")),
+            }
+        }
         "set" => {
             let items = form
                 .rest()
@@ -327,6 +337,10 @@ fn value_sexp(v: &SecValue) -> Sexp {
         SecValue::Bool(b) => Sexp::raw(if *b { "true" } else { "false" }),
         SecValue::Long(n) => Sexp::new(SexpKind::Int(i128::from(*n))),
         SecValue::Str(s) => Sexp::new(SexpKind::Str(s.clone())),
+        SecValue::Date(d) => Sexp::list(vec![
+            Sexp::raw("date"),
+            Sexp::new(SexpKind::Str(crate::text::literal::format_date(*d))),
+        ]),
         SecValue::Entity(uid) => Sexp::list(vec![
             Sexp::raw("entity"),
             Sexp::symbol(uid.ty.as_str().split('.')),

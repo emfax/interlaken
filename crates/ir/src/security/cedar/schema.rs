@@ -30,6 +30,7 @@ fn cedar_type(ty: &DataType) -> Option<String> {
         DataType::Scalar(ScalarType::Bool) => "Bool".into(),
         DataType::Scalar(ScalarType::Int2 | ScalarType::Int4 | ScalarType::Int8) => "Long".into(),
         DataType::Scalar(ScalarType::Text) => "String".into(),
+        DataType::Scalar(ScalarType::Date) => "datetime".into(),
         DataType::Array(element) => format!("Set<{}>", cedar_type(&element.data)?),
         _ => return None,
     })

@@ -191,6 +191,7 @@ async fn load_entity(
                     }),
                     (None, Datum::Bool(b)) => SecValue::Bool(*b),
                     (None, Datum::Text(s)) => SecValue::Str(s.clone()),
+                    (None, Datum::Date(d)) => SecValue::Date(*d),
                     (None, d) => match datum_key(d)? {
                         EntityKey::Long(v) => SecValue::Long(v),
                         EntityKey::Str(_) => return None,

@@ -239,7 +239,10 @@ impl Env<'_> {
                     CmpOp::Eq => SecValue::Bool(a == b),
                     CmpOp::Ne => SecValue::Bool(a != b),
                     _ => {
-                        let (x, y) = (long(a)?, long(b)?);
+                        let (x, y) = match (a, b) {
+                            (SecValue::Date(x), SecValue::Date(y)) => (i64::from(x), i64::from(y)),
+                            (a, b) => (long(a)?, long(b)?),
+                        };
                         SecValue::Bool(match op {
                             CmpOp::Lt => x < y,
                             CmpOp::Le => x <= y,
@@ -549,6 +552,32 @@ mod tests {
         );
         assert_eq!(eval("(like \"axxb\" \"a*b\")", 1), Ok(SecValue::Bool(true)));
         assert_eq!(eval("context.mfa", 1), Ok(SecValue::Bool(true)));
+    }
+
+    #[test]
+    /// Assert dates are ordered and equal among themselves, read and
+    /// printed as `(date "…")`, and never compared with integers.
+    fn dates() {
+        let (new_year, eve) = ("(date \"2027-01-01\")", "(date \"2026-12-31\")");
+        assert_eq!(
+            eval(&format!("(< {eve} {new_year})"), 1),
+            Ok(SecValue::Bool(true))
+        );
+        assert_eq!(
+            eval(&format!("(>= {eve} {new_year})"), 1),
+            Ok(SecValue::Bool(false))
+        );
+        assert_eq!(
+            eval(&format!("(== {new_year} {new_year})"), 1),
+            Ok(SecValue::Bool(true))
+        );
+        assert!(
+            eval(&format!("(< {new_year} 20819)"), 1).is_err(),
+            "not an integer"
+        );
+        assert!(parse_sec_expr("(date \"2027-02-30\")").is_err());
+        let printed = crate::security::text::print_sec_expr(&parse_sec_expr(new_year).unwrap());
+        assert_eq!(printed, new_year);
     }
 
     #[test]

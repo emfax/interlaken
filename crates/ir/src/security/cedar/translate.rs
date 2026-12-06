@@ -2,8 +2,8 @@
 //!
 //! Residual policies from TPE have an unconstrained scope and one `when`
 //! clause; this converts that expression. Constructs the sublanguage has
-//! no counterpart for (extension types, tags, `isEmpty`, unknowns) are
-//! rejected, which makes security lowering fail closed.
+//! no counterpart for (extension types other than dates, tags, `isEmpty`,
+//! unknowns) are rejected, which makes security lowering fail closed.
 
 use cedar_policy::pst;
 
@@ -49,6 +49,19 @@ pub(crate) fn eid(key: &EntityKey) -> String {
         EntityKey::Long(v) => v.to_string(),
         EntityKey::Str(s) => s.clone(),
     }
+}
+
+/// The milliseconds in a day.
+const DAY_MS: i64 = 86_400_000;
+
+/// Return the date `duration` after `base`, for a duration in Cedar's
+/// canonical form (`"<ms>ms"`) of whole days; `None` otherwise.
+fn days_after(base: i32, duration: &str) -> Option<i32> {
+    let ms: i64 = duration.strip_suffix("ms")?.parse().ok()?;
+    if ms % DAY_MS != 0 {
+        return None;
+    }
+    base.checked_add(i32::try_from(ms / DAY_MS).ok()?)
 }
 
 /// Converts residual expressions for one request.
@@ -101,7 +114,51 @@ impl Translator<'_> {
                 bx(SecExpr::Lit(SecValue::Long(0))),
                 bx(self.expr(expr)?),
             ),
+            // A date literal: `datetime("2027-01-01")`, a day at midnight UTC.
+            // Times of day have no counterpart, so they fail closed.
+            pst::Expr::UnaryOp {
+                op: pst::UnaryOp::Datetime,
+                expr,
+            } => match &**expr {
+                pst::Expr::Literal(pst::Literal::String(s)) => SecExpr::Lit(SecValue::Date(
+                    crate::text::literal::parse_date(s)
+                        .filter(|_| s.len() == 10)
+                        .ok_or_else(|| {
+                            unsupported(format!("datetime {s:?}, which isn't a date"))
+                        })?,
+                )),
+                _ => return Err(unsupported("datetime of a non-literal")),
+            },
             pst::Expr::UnaryOp { op, .. } => return Err(unsupported(format!("operator {op:?}"))),
+            // How Cedar writes a datetime it has evaluated:
+            // `datetime("1970-01-01").offset(duration("<ms>ms"))`. Whole days
+            // are dates; anything finer fails closed.
+            pst::Expr::BinaryOp {
+                op: pst::BinaryOp::Offset,
+                left,
+                right,
+            } => {
+                let SecExpr::Lit(SecValue::Date(base)) = self.expr(left)? else {
+                    return Err(unsupported("offset of something other than a date"));
+                };
+                let pst::Expr::UnaryOp {
+                    op: pst::UnaryOp::Duration,
+                    expr,
+                } = &**right
+                else {
+                    return Err(unsupported(
+                        "offset by something other than a duration literal",
+                    ));
+                };
+                let pst::Expr::Literal(pst::Literal::String(text)) = &**expr else {
+                    return Err(unsupported("duration of a non-literal"));
+                };
+                SecExpr::Lit(SecValue::Date(days_after(base, text).ok_or_else(|| {
+                    unsupported(format!(
+                        "offset by duration {text:?}, which isn't whole days"
+                    ))
+                })?))
+            }
             pst::Expr::BinaryOp { op, left, right } => {
                 let (l, r) = (bx(self.expr(left)?), bx(self.expr(right)?));
                 match op {
@@ -201,5 +258,22 @@ impl Translator<'_> {
             pst::Expr::ResidualError => SecExpr::Error,
             other => return Err(unsupported(format!("expression {other:?}"))),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::days_after;
+
+    #[test]
+    /// Assert whole days of Cedar's canonical durations are dates, before
+    /// and after the base, and anything finer or malformed isn't.
+    fn offsets_are_whole_days() {
+        assert_eq!(days_after(0, "1798675200000ms"), Some(20_818));
+        assert_eq!(days_after(0, "-86400000ms"), Some(-1));
+        assert_eq!(days_after(10, "0ms"), Some(10));
+        assert_eq!(days_after(0, "86400001ms"), None);
+        assert_eq!(days_after(0, "1d"), None);
+        assert_eq!(days_after(i32::MAX, "86400000ms"), None);
     }
 }

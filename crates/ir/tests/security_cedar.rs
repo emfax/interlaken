@@ -289,6 +289,7 @@ fn cedar_value(v: &SecValue) -> String {
         SecValue::Bool(b) => b.to_string(),
         SecValue::Long(n) => n.to_string(),
         SecValue::Str(s) => format!("{s:?}"),
+        SecValue::Date(_) => unreachable!("the oracle generates no dates"),
         SecValue::Entity(uid) => match &uid.key {
             EntityKey::Long(k) => format!("{}::\"{k}\"", uid.ty),
             EntityKey::Str(k) => format!("{}::{k:?}", uid.ty),

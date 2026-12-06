@@ -33,6 +33,8 @@ enum Kind {
     Long,
     /// Text.
     Str,
+    /// A calendar date.
+    Date,
     /// An entity of the given type, represented by its key.
     Entity(Ident),
     /// An array (set) of elements of the given kind.
@@ -184,6 +186,7 @@ fn column_kind(ty: &DataType, references: Option<&Ident>) -> Option<Kind> {
         DataType::Scalar(ScalarType::Bool) => Kind::Bool,
         DataType::Scalar(ScalarType::Int2 | ScalarType::Int4 | ScalarType::Int8) => Kind::Long,
         DataType::Scalar(ScalarType::Text) => Kind::Str,
+        DataType::Scalar(ScalarType::Date) => Kind::Date,
         DataType::Array(element) => Kind::Set(Box::new(column_kind(&element.data, None)?)),
         _ => return None,
     })
@@ -491,6 +494,9 @@ impl Lowerer<'_> {
             SecExpr::Lit(SecValue::Str(s)) => {
                 Lowered::new(Expr::Literal(Value::Text(s.clone())), Kind::Str)
             }
+            SecExpr::Lit(SecValue::Date(d)) => {
+                Lowered::new(Expr::Literal(Value::Date(*d)), Kind::Date)
+            }
             SecExpr::Lit(SecValue::Entity(uid)) => {
                 Lowered::new(Self::key_literal(uid), Kind::Entity(uid.ty.clone()))
             }
@@ -564,7 +570,8 @@ impl Lowerer<'_> {
                     CmpOp::Eq | CmpOp::Ne if !comparable => boolean(*op == CmpOp::Ne),
                     CmpOp::Eq => binary(BinaryOp::Eq, a.expr, b.expr),
                     CmpOp::Ne => binary(BinaryOp::Ne, a.expr, b.expr),
-                    _ if a.kind != Kind::Long || b.kind != Kind::Long => raise(),
+                    // Integers and dates are ordered, each only with its own kind.
+                    _ if !comparable || !matches!(a.kind, Kind::Long | Kind::Date) => raise(),
                     CmpOp::Lt => binary(BinaryOp::Lt, a.expr, b.expr),
                     CmpOp::Le => binary(BinaryOp::Le, a.expr, b.expr),
                     CmpOp::Gt => binary(BinaryOp::Gt, a.expr, b.expr),

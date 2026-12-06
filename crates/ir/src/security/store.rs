@@ -48,6 +48,7 @@ pub(crate) fn value_of(d: &Datum, references: Option<&Ident>) -> Option<SecValue
             EntityKey::Str(_) => return None,
         },
         Datum::Text(v) => SecValue::Str(v.clone()),
+        Datum::Date(v) => SecValue::Date(*v),
         Datum::Array(items) => {
             SecValue::Set(items.iter().filter_map(|i| value_of(i, None)).collect())
         }

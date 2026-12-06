@@ -95,6 +95,9 @@ fn restricted(v: &SecValue) -> Result<RestrictedExpression, SecurityError> {
         SecValue::Bool(b) => RestrictedExpression::new_bool(*b),
         SecValue::Long(n) => RestrictedExpression::new_long(*n),
         SecValue::Str(s) => RestrictedExpression::new_string(s.clone()),
+        SecValue::Date(d) => {
+            RestrictedExpression::new_datetime(crate::text::literal::format_date(*d))
+        }
         SecValue::Entity(uid) => RestrictedExpression::new_entity_uid(cedar_uid(uid)?),
         SecValue::Set(items) => RestrictedExpression::new_set(
             items

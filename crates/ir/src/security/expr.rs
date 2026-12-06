@@ -65,6 +65,9 @@ pub enum SecValue {
     Long(i64),
     /// A string.
     Str(String),
+    /// A calendar date, as days since 1970-01-01 (a `date` column). Cedar
+    /// sees it as a `datetime` at midnight UTC.
+    Date(i32),
     /// An entity reference.
     Entity(EntityUid),
     /// A set (duplicates are not significant).
