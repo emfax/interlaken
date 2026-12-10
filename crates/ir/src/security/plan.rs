@@ -44,11 +44,13 @@ use std::collections::HashMap;
 use super::error::SecurityError;
 use super::eval::EntityStore;
 use super::expr::{Action, EntityUid, Mask, SecExpr};
-use super::lower::Lowerer;
+use super::lower::{Lowerer, OwnEdge};
 use super::provider::{ColumnAccess, PartialRequest, PolicyProvider, Residual, SecurityContext};
 use crate::catalog::Catalog;
 use crate::expr::{Expr, NamedExpr};
-use crate::names::{BindingId, ColumnId, ColumnRef, FunctionRef, TableId, TableRef, TargetColumn};
+use crate::names::{
+    BindingId, ColumnId, ColumnRef, FunctionRef, Ident, TableId, TableRef, TargetColumn,
+};
 use crate::rel::{Plan, Rel};
 use crate::value::Value;
 
@@ -171,6 +173,54 @@ impl Lowering<'_> {
         actions: &[Action],
         resource: &dyn Fn(ColumnId) -> Expr,
     ) -> Result<Option<Expr>, SecurityError> {
+        self.condition_with(table, actions, resource, &[])
+    }
+
+    /// Return the edges a written row of `table` holds into its own entity
+    /// (see [`OwnEdge`]): one per membership whose edges are `table`'s rows
+    /// and whose group column is the key of the entity `table` backs.
+    ///
+    /// `new_row` gives the written row's columns; for an update, `old_row`
+    /// gives the old row's value of a column the update assigns.
+    fn own_edges(
+        &self,
+        table: TableId,
+        new_row: &dyn Fn(ColumnId) -> Expr,
+        old_row: &dyn Fn(ColumnId) -> Option<Expr>,
+    ) -> Vec<OwnEdge> {
+        let Some(entity) = self.catalog.entity_for_table(table) else {
+            return Vec::new();
+        };
+        let mut members: Vec<Ident> = self
+            .catalog
+            .entities()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        members.extend(self.catalog.principal_types());
+        members
+            .iter()
+            .flat_map(|m| self.catalog.memberships_of(m))
+            .filter(|m| {
+                m.edges == table && m.group == entity.name && m.edge_columns.1 == entity.key
+            })
+            .map(|m| OwnEdge {
+                member_type: m.member.clone(),
+                member: new_row(m.edge_columns.0),
+                old_member: old_row(m.edge_columns.0),
+            })
+            .collect()
+    }
+
+    /// Like [`condition`](Self::condition), lowering `in resource` through
+    /// the edges `own_edges` returns.
+    fn condition_with(
+        &mut self,
+        table: TableId,
+        actions: &[Action],
+        resource: &dyn Fn(ColumnId) -> Expr,
+        own_edges: &[OwnEdge],
+    ) -> Result<Option<Expr>, SecurityError> {
         let Some(entity) = self.catalog.entity_for_table(table) else {
             return Ok(None);
         };
@@ -191,6 +241,7 @@ impl Lowering<'_> {
                         resource,
                         principal_and_ancestors: self.principal_and_ancestors.clone(),
                         next_alias: self.next_alias,
+                        own_edges: own_edges.to_vec(),
                     };
                     parts.push(lowerer.condition(&e)?);
                     self.next_alias = lowerer.next_alias;
@@ -225,6 +276,7 @@ impl Lowering<'_> {
             resource,
             principal_and_ancestors: self.principal_and_ancestors.clone(),
             next_alias: self.next_alias,
+            own_edges: Vec::new(),
         };
         let lowered = lowerer.condition(condition)?;
         self.next_alias = lowerer.next_alias;
@@ -508,13 +560,15 @@ impl Lowering<'_> {
                         },
                     }
                 };
-                let input = match self.condition(t, &[Action::Insert], &resource)? {
-                    None => input,
-                    Some(check) => Rel::WriteCheck {
-                        input: Box::new(input),
-                        check,
-                    },
-                };
+                let own_edges = self.own_edges(t, &resource, &|_| None);
+                let input =
+                    match self.condition_with(t, &[Action::Insert], &resource, &own_edges)? {
+                        None => input,
+                        Some(check) => Rel::WriteCheck {
+                            input: Box::new(input),
+                            check,
+                        },
+                    };
                 let target_row = target.binding;
                 let insert = Rel::Insert {
                     target,
@@ -545,7 +599,14 @@ impl Lowering<'_> {
                             |a| a.value.clone(),
                         )
                 };
-                let input = match self.condition(t, &[Action::Update], &new_row)? {
+                let old_row = |c: ColumnId| -> Option<Expr> {
+                    assignments
+                        .iter()
+                        .any(|a| a.column == TargetColumn::Id(c))
+                        .then(|| Expr::Column(ColumnRef::bound(source, c)))
+                };
+                let own_edges = self.own_edges(t, &new_row, &old_row);
+                let input = match self.condition_with(t, &[Action::Update], &new_row, &own_edges)? {
                     None => input,
                     Some(check) => Rel::WriteCheck {
                         input: Box::new(input),

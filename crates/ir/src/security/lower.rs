@@ -78,6 +78,32 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) principal_and_ancestors: Vec<EntityUid>,
     /// Counter for unique subquery aliases.
     pub(crate) next_alias: u32,
+    /// For the write check of a row whose own key is the group of
+    /// memberships its table holds the edges of: those edges (see
+    /// [`OwnEdge`]). Empty otherwise.
+    pub(crate) own_edges: Vec<OwnEdge>,
+}
+
+/// A membership edge the checked row itself holds, into its own entity.
+///
+/// A row of an edges table whose group column is the row's own key (an
+/// address in its party) makes its member a member of the row: the row
+/// grants access to itself. Closures follow edges only once they are
+/// written, so a write check reading them sees the row's entity without
+/// this edge: a new row has no members yet, and an updated one keeps the
+/// member it had. For `X in resource`, the check therefore also accepts
+/// `X` in the new member, and where an update assigns the member column,
+/// stops accepting what `X` reached only through the old one (ADR-0018).
+/// Edges the row adds between other entities (a user in a company) never
+/// count, so a row can't grant the access its own check needs.
+#[derive(Clone, Debug)]
+pub(crate) struct OwnEdge {
+    /// The member entity type.
+    pub(crate) member_type: Ident,
+    /// The new row's member key.
+    pub(crate) member: Expr,
+    /// For an update assigning the member column, the old row's member key.
+    pub(crate) old_member: Option<Expr>,
 }
 
 /// Construct a binary expression.
@@ -367,6 +393,67 @@ impl Lowerer<'_> {
 
     /// Lower `a in b`.
     fn hierarchy(&mut self, a: &SecExpr, b: &SecExpr) -> Result<Lowered, SecurityError> {
+        let before = self.hierarchy_before(a, b)?;
+        if !matches!(b, SecExpr::Resource) || self.own_edges.is_empty() {
+            return Ok(before);
+        }
+        // `a in resource` through the row's own edges (see `OwnEdge`).
+        let edges = std::mem::take(&mut self.own_edges);
+        let mut gained = Vec::new();
+        let mut lost = Vec::new();
+        for edge in &edges {
+            gained.push(self.in_entity(a, edge.member.clone(), &edge.member_type)?);
+            if let Some(old) = &edge.old_member {
+                lost.push(self.in_entity(a, old.clone(), &edge.member_type)?);
+            }
+        }
+        self.own_edges = edges;
+        let kept = if lost.is_empty() {
+            before.expr
+        } else {
+            Expr::And(vec![
+                before.expr,
+                Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(any(lost)),
+                },
+            ])
+        };
+        Ok(Lowered::new(any(vec![kept, any(gained)]), Kind::Bool))
+    }
+
+    /// Return the condition that `a` is in the entity `group` of type
+    /// `group_type`, FALSE where `group` is NULL.
+    fn in_entity(
+        &mut self,
+        a: &SecExpr,
+        group: Expr,
+        group_type: &Ident,
+    ) -> Result<Expr, SecurityError> {
+        let test = if let SecExpr::Lit(SecValue::Entity(principal)) = a
+            && principal == &self.principal_and_ancestors[0]
+        {
+            let options = self
+                .principal_and_ancestors
+                .iter()
+                .filter(|uid| &uid.ty == group_type)
+                .map(|uid| binary(BinaryOp::Eq, group.clone(), Self::key_literal(uid)))
+                .collect();
+            any(options)
+        } else {
+            let member = self.lower(a)?;
+            let Kind::Entity(member_type) = member.kind else {
+                return Err(SecurityError::Unsupported(
+                    "in with a non-entity member".into(),
+                ));
+            };
+            self.member_of(member.expr, &member_type, group, group_type)?
+        };
+        Ok(Expr::Coalesce(vec![test, boolean(false)]))
+    }
+
+    /// Lower `a in b` over the memberships as they stood before the statement.
+    fn hierarchy_before(&mut self, a: &SecExpr, b: &SecExpr) -> Result<Lowered, SecurityError> {
         // The principal (known, with its ancestors) in an entity computed from the resource.
         if let SecExpr::Lit(SecValue::Entity(principal)) = a
             && principal == &self.principal_and_ancestors[0]

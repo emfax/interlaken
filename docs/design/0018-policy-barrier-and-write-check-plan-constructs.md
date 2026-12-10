@@ -71,6 +71,16 @@ Both parts are engine-produced and leakproof; the split only changes where they 
 - **Residual split.** Splitting the residual into a storage `RowFilter` is part of physical planning (executor).
 - **Column-level reads.** A column becomes governed once a column-level policy names it (`(permit (read) Doc COND :column secret)`). The principal may read it only if those policies allow every row; a decision that depends on the row denies, failing closed. A plan that references a denied column, in any expression or by consuming whole rows (plan output, set operations, `DISTINCT`, inserts), fails with a permission error naming the column. Masking functions remain future work.
 
+**Rows that are their own group's edges (2026-12-11).**
+- **When it applies.** Some tables hold the edges of a membership whose group column is the table's own entity key. For example, `Team in Note` over `notes (team id)` puts a note in its team's members through the note's own row.
+- **The problem.** A write check reads closures as they stood before the statement, but the row's edge reaches the closure only as it's written. So without special handling:
+  - a member inserting a note into their own team was refused, because the new note had no members yet;
+  - with `update` allowed, moving a note to another team while keeping its key passed, because the old edge was still in the closure.
+- **The rule.** In the write check of an insert or update, `X in resource` also accepts `X in m` for the new row's member key `m`, for each such membership. Where an update assigns the member column, the check stops accepting what `X` reached through the old member key.
+- **Fails closed.** The old-member rule also drops paths that reached the row through other edges as well. It is exact when the row is the only edge into its entity. Each row is checked against memberships as they stood before the statement plus its own edge, so a row whose access depends on another row of the same statement is refused.
+- **Edges between other entities never count.** A row adding a user to a team can't authorize itself, because only edges into the row's own entity are counted. Running the check after closure maintenance instead would have let such a row authorize itself.
+- `Lowerer::hierarchy` lowers this; `plan.rs` finds the memberships (`own_edges`); `crates/engine/tests/own_edges.rs` tests it.
+
 Both nodes are privileged: the verifier rejects them in client IR ([ADR-0013](0013-ir-forms-formats-resolver-and-verifier.md)). The executor enforces these rules at run time ([ADR-0025](0025-runtime-security-enforcement-in-executor.md)).
 
 ## Implementation Phases
