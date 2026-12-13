@@ -316,6 +316,12 @@ async fn references_are_grants() {
     // The membership is app's: its owner drops it, crm's can't.
     refused(session(&engine, user(2)).drop_membership("User", "crm.Contact").await);
     app.drop_membership("User", "crm.Contact").await.unwrap();
+
+    // Declared again, it goes when app's namespace is dropped.
+    app.declare_membership(&membership).await.unwrap();
+    let mut root = session(&engine, admin());
+    root.drop_namespace("app", true).await.unwrap();
+    root.drop_namespace("crm", true).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -217,7 +217,13 @@ pub async fn drop_namespace(txn: &Txn, name: &str, cascade: bool) -> Result<(), 
     let mut memberships = Vec::new();
     for row in read_all(txn, MEMBERSHIPS, Vec::new()).await? {
         let (member, group) = (text_at(&row, 0)?, text_at(&row, 1)?);
-        if within(member, name) || within(group, name) {
+        // A membership held in the namespace's tables goes with them, even
+        // between other namespaces' types (ADR-0046 §4).
+        let held = |i: usize| match row.get(i) {
+            Some(Datum::Int4(id)) => table_ids.contains(id),
+            _ => false,
+        };
+        if within(member, name) || within(group, name) || held(2) || held(5) {
             memberships.push((member.to_owned(), group.to_owned()));
         }
     }
