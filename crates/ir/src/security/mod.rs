@@ -29,7 +29,10 @@ mod store;
 mod text;
 
 pub use cache::{CacheStats, CachedProvider, ResidualCache, VOLATILE_CONTEXT_FIELDS};
-pub use cedar::{CedarProvider, cedar_schema, policy_resource_types};
+pub use cedar::{
+    CedarProvider, GrantRequest, PolicyPart, TYPE_ENTITY, authorize_grant, cedar_schema, condition_types, grant_policy_types,
+    policy_parts, policy_resource_types,
+};
 pub use closure::{Closure, CycleError};
 pub use error::SecurityError;
 pub use eval::{EntityStore, EvalFailure, ResourceData};

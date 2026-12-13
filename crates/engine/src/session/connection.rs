@@ -111,9 +111,78 @@ pub(crate) async fn may_change(step: &Step<'_>, namespaces: &[&str]) -> Result<(
 /// administrators any, and a namespace's owner its namespace's (ADR-0042).
 async fn may_change_policies(step: &Step<'_>, proposal: i64) -> Result<(), EngineError> {
     match crate::policy::proposal_scope(step.txn, proposal).await? {
-        Some(scope) => may_change(step, &[scope.as_str()]).await,
+        Some(scope) => may_change_scope(step, &scope).await,
         None => may_change(step, &[]).await,
     }
+}
+
+/// Check that the principal may change policy scope `scope`: a namespace's
+/// set or grant policies its owner, the database-wide grant policies
+/// `admin` (ADR-0046).
+async fn may_change_scope(step: &Step<'_>, scope: &str) -> Result<(), EngineError> {
+    match crate::policy::ScopeKind::of(scope).owner() {
+        Some(namespace) => may_change(step, &[namespace]).await,
+        None => may_change(step, &[]).await,
+    }
+}
+
+/// Check that the principal may grant what proposal `proposal` grants on
+/// other namespaces' types, recording the grants if `record` (ADR-0046).
+async fn may_grant(step: &Step<'_>, proposal: i64, record: bool) -> Result<(), EngineError> {
+    let Some(scope) = crate::policy::proposal_scope(step.txn, proposal).await? else {
+        return Ok(());
+    };
+    let document = crate::policy::proposal(step.txn, proposal)
+        .await?
+        .ok_or(EngineError::ProposalNotFound(proposal))?
+        .document;
+    match crate::policy::ScopeKind::of(&scope) {
+        crate::policy::ScopeKind::Namespace(namespace) => {
+            // A set that's malformed fails verification's validation gate,
+            // so activation refuses it there.
+            let Ok(wanted) = crate::policy::wanted_for_policies(
+                document.language,
+                namespace,
+                &document.body,
+                step.catalog.as_ref(),
+            ) else {
+                return Ok(());
+            };
+            grant(step, namespace, &wanted, record).await
+        }
+        _ => crate::policy::check_grant_set(
+            document.language,
+            &scope,
+            &document.body,
+            step.privileges.admin,
+        ),
+    }
+}
+
+/// Check that the principal may grant `wanted` from namespace `from`,
+/// recording the grants if `record` (ADR-0046).
+async fn grant(
+    step: &Step<'_>,
+    from: &str,
+    wanted: &[crate::policy::Wanted],
+    record: bool,
+) -> Result<(), EngineError> {
+    let applier = crate::policy::Applier {
+        principal: &step.context.principal,
+        admin: step.privileges.admin,
+    };
+    crate::policy::check_grants(step.txn, step.catalog.as_ref(), applier, from, wanted, record).await
+}
+
+/// Return the entity types declared over stored table `table`.
+fn entities_over(step: &Step<'_>, table: &str) -> Vec<String> {
+    use interlaken_ir::catalog::Catalog as _;
+    let ir = step.catalog.as_ref();
+    ir.entities()
+        .iter()
+        .filter(|e| ir.table_by_id(e.table).is_some_and(|t| t.name.joined() == table))
+        .map(|e| e.name.to_string())
+        .collect()
 }
 
 /// Return the stored name of `name`, an index, entity type or foreign key
@@ -1060,6 +1129,17 @@ impl Session {
         Arc::clone(&self.engine.inner.file_stores)
     }
 
+    /// Return the grants accepted on other namespaces' types, with who
+    /// applied each and when (ADR-0046).
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error.
+    pub async fn recorded_grants(&mut self) -> Result<Vec<crate::policy::Grant>, EngineError> {
+        self.run(Kind::Query, async |step: &Step<'_>| crate::policy::grants(step.txn).await)
+            .await
+    }
+
     /// Return the privileges the session's principal holds.
     ///
     /// # Errors
@@ -1196,11 +1276,21 @@ impl Session {
             let name = child_name(catalog::namespace_of(&table), &spec.name)?;
             may_change(step, &[catalog::namespace_of(&table)]).await?;
             let mut spec = spec.clone();
+            let mut wanted = Vec::new();
             for attribute in &mut spec.attributes {
                 if let Some(target) = &attribute.references {
-                    attribute.references = Some(existing(step, ObjectKind::Entity, target).await?);
+                    let target = existing(step, ObjectKind::Entity, target).await?;
+                    // Referencing another namespace's type is a condition
+                    // on it (ADR-0046 §5); public types stay as they were.
+                    if crate::policy::type_namespace(&target)
+                        .is_some_and(|n| n != catalog::namespace_of(&table))
+                    {
+                        wanted.push(crate::policy::Wanted::of(&target, "condition"));
+                    }
+                    attribute.references = Some(target);
                 }
             }
+            grant(step, catalog::namespace_of(&table), &wanted, true).await?;
             let spec = EntitySpec {
                 name,
                 table,
@@ -1268,16 +1358,12 @@ impl Session {
                 closure: existing(step, ObjectKind::Table, &spec.closure).await?,
                 ..spec.clone()
             };
-            may_change(
-                step,
-                &[
-                    catalog::namespace_of(&spec.member),
-                    catalog::namespace_of(&spec.group),
-                    catalog::namespace_of(&spec.edges),
-                    catalog::namespace_of(&spec.closure),
-                ],
-            )
-            .await?;
+            // A membership is the edges' namespace's; into another
+            // namespace's group it's a grant on that type (ADR-0046 §5).
+            let from = catalog::namespace_of(&spec.edges);
+            may_change(step, &[from, catalog::namespace_of(&spec.closure)]).await?;
+            let wanted = [crate::policy::Wanted::of(&spec.group, "membership")];
+            grant(step, from, &wanted, true).await?;
             catalog::declare_membership(step.txn, &spec).await
         })
         .await
@@ -1292,14 +1378,26 @@ impl Session {
         self.run(Kind::Catalog, async |step: &Step<'_>| {
             let member = existing(step, ObjectKind::Entity, member).await?;
             let group = existing(step, ObjectKind::Entity, group).await?;
-            may_change(
-                step,
-                &[
-                    catalog::namespace_of(&member),
-                    catalog::namespace_of(&group),
-                ],
-            )
-            .await?;
+            // A membership is dropped by its own namespace's owner: the
+            // namespace of its edges (ADR-0046 §4).
+            use interlaken_ir::catalog::Catalog as _;
+            let ir = step.catalog.as_ref();
+            let edges = ir
+                .memberships_of(&interlaken_ir::Ident::new(member.as_str()))
+                .iter()
+                .find(|m| m.group.as_str() == group)
+                .and_then(|m| ir.table_by_id(m.edges))
+                .map(|t| t.name.joined());
+            match &edges {
+                Some(edges) => may_change(step, &[catalog::namespace_of(edges)]).await?,
+                None => {
+                    may_change(
+                        step,
+                        &[catalog::namespace_of(&member), catalog::namespace_of(&group)],
+                    )
+                    .await?;
+                }
+            }
             catalog::drop_membership(step.txn, &member, &group).await
         })
         .await
@@ -1319,14 +1417,21 @@ impl Session {
             let table = existing(step, ObjectKind::Table, &spec.table).await?;
             let references = existing(step, ObjectKind::Table, &spec.references).await?;
             let name = child_name(catalog::namespace_of(&table), &spec.name)?;
-            may_change(
-                step,
-                &[
-                    catalog::namespace_of(&table),
-                    catalog::namespace_of(&references),
-                ],
-            )
-            .await?;
+            // A reference to another namespace's table reveals whether a
+            // row exists: a condition on its types (ADR-0046 §5). A table
+            // no type is declared over still needs its owner.
+            let from = catalog::namespace_of(&table);
+            may_change(step, &[from]).await?;
+            if catalog::namespace_of(&references) != from {
+                let wanted: Vec<_> = entities_over(step, &references)
+                    .iter()
+                    .map(|ty| crate::policy::Wanted::of(ty, "condition"))
+                    .collect();
+                if wanted.is_empty() {
+                    may_change(step, &[catalog::namespace_of(&references)]).await?;
+                }
+                grant(step, from, &wanted, true).await?;
+            }
             let spec = ForeignKeySpec {
                 name,
                 table,
@@ -1549,7 +1654,7 @@ impl Session {
         let proposer = format!("{}", self.context.principal);
         let result = self
             .run(Kind::Policy, async |step: &Step<'_>| {
-                may_change(step, &[scope]).await?;
+                may_change_scope(step, scope).await?;
                 crate::policy::submit_scoped_proposal(
                     step.txn, scope, document, invariants, &proposer,
                 )
@@ -1572,6 +1677,7 @@ impl Session {
         let result = self
             .run(Kind::Policy, async |step: &Step<'_>| {
                 may_change_policies(step, proposal).await?;
+                may_grant(step, proposal, false).await?;
                 let catalog: Arc<dyn interlaken_ir::catalog::Catalog> = step.catalog.clone();
                 verify_locally(step.txn, catalog, proposal, &verifier, &base).await
             })
@@ -1597,6 +1703,7 @@ impl Session {
         let result = self
             .run(Kind::Policy, async |step: &Step<'_>| {
                 may_change_policies(step, proposal).await?;
+                may_grant(step, proposal, true).await?;
                 activate(step.txn, proposal, confirmed_by.as_deref()).await
             })
             .await;

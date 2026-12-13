@@ -202,11 +202,22 @@ pub async fn verify_locally(
         None => super::scopes::Replacing::Baseline(&proposal.document),
         Some(scope) => super::scopes::Replacing::Scope(scope, &proposal.document.body),
     };
-    let proposed = match &scope {
-        Some(scope) => super::scopes::check_confined(
+    // A namespace's set must constrain each policy to a type in a
+    // namespace; whether its principal may grant on others' types is
+    // checked as it's verified and activated (ADR-0046).
+    let proposed = match scope.as_deref().map(super::grants::ScopeKind::of) {
+        Some(super::grants::ScopeKind::Namespace(scope)) => super::grants::wanted_for_policies(
             proposal.document.language,
             scope,
             &proposal.document.body,
+            catalog.as_ref(),
+        )
+        .map(drop),
+        Some(_) => super::grants::check_grant_set(
+            proposal.document.language,
+            scope.as_deref().unwrap_or_default(),
+            &proposal.document.body,
+            true,
         ),
         None => Ok(()),
     }

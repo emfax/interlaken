@@ -138,14 +138,14 @@ async fn namespaces_govern_their_tables() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-/// Assert a namespace's set can't concern another namespace's types, or
-/// leave its resource unconstrained.
+/// Assert a namespace's set can't leave its resource unconstrained or
+/// concern public types, and concerns another namespace's types only with
+/// the right to grant on them (ADR-0046).
 async fn namespace_sets_are_confined() {
     let dir = tempfile::tempdir().unwrap();
     let engine = database(dir.path()).await;
     let mut owner = session(&engine, user(1));
     for body in [
-        r#"permit (principal, action == Action::"read", resource is crm::Contact);"#,
         r#"permit (principal, action == Action::"read", resource);"#,
         r#"permit (principal, action == Action::"read", resource is User);"#,
     ] {
@@ -155,6 +155,14 @@ async fn namespace_sets_are_confined() {
             "{body}: {error}"
         );
     }
+    let error = scoped(
+        &mut owner,
+        "app",
+        r#"permit (principal, action == Action::"read", resource is crm::Contact);"#,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.sqlstate(), "42501", "{error}");
     assert_eq!(count(&engine, user(2), "crm.contacts").await, 0);
 }
 

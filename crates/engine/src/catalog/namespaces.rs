@@ -273,6 +273,7 @@ pub async fn drop_namespace(txn: &Txn, name: &str, cascade: bool) -> Result<(), 
         txn.next_statement();
     }
     crate::policy::drop_policy_scope(txn, name).await?;
+    crate::policy::drop_policy_scope(txn, &crate::policy::grants_scope(name)).await?;
     crate::files::drop_namespace_chunks(txn, name).await?;
     crate::files::forget_file_namespace(txn, name).await?;
     let table = table(txn).await?;

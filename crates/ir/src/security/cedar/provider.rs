@@ -74,7 +74,7 @@ impl std::fmt::Debug for CedarProvider {
 }
 
 /// Return the Cedar UID of an entity.
-fn cedar_uid(uid: &EntityUid) -> Result<CedarUid, SecurityError> {
+pub(super) fn cedar_uid(uid: &EntityUid) -> Result<CedarUid, SecurityError> {
     let ty = EntityTypeName::from_str(&super::schema::to_cedar(uid.ty.as_str()))
         .map_err(|e| cedar_error("entity type", e))?;
     Ok(CedarUid::from_type_name_and_id(

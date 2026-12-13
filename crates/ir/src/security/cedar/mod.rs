@@ -11,9 +11,11 @@
 //! - [`provider`] implements [`PolicyProvider`](super::PolicyProvider):
 //!   partial evaluation with TPE, writes with Cedar's own authorizer.
 
+mod grants;
 mod provider;
 mod schema;
 mod translate;
 
+pub use grants::{GrantRequest, PolicyPart, TYPE_ENTITY, authorize_grant, condition_types, grant_policy_types, policy_parts};
 pub use provider::CedarProvider;
 pub use schema::{cedar_schema, policy_resource_types};

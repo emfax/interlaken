@@ -10,6 +10,7 @@
 //! replication exists, across many.
 
 mod document;
+mod grants;
 mod proposals;
 mod prover;
 mod scopes;
@@ -19,6 +20,10 @@ mod snapshot;
 mod tables;
 mod verify;
 
+pub use grants::{DATABASE_GRANTS, Grant, grants, grants_scope};
+pub(crate) use grants::{
+    Applier, ScopeKind, Wanted, check as check_grants, check_grant_set, type_namespace, wanted_for_policies,
+};
 pub use document::{ActivePolicies, PolicyDocument, PolicyLanguage, build_provider};
 pub use proposals::{
     Proposal, ProposalState, activate, pending_proposals, proposal, submit_proposal,

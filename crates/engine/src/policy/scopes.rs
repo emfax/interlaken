@@ -262,13 +262,17 @@ pub(crate) fn effective(
         Replacing::Baseline(document) => document,
         _ => &baseline.document,
     };
-    let mut bodies: BTreeMap<&str, &str> = scopes
+    let mut sets: BTreeMap<&str, &str> = scopes
         .iter()
+        .filter(|s| !super::grants::is_grants(&s.scope))
         .map(|s| (s.scope.as_str(), s.body.as_str()))
         .collect();
-    if let Replacing::Scope(scope, body) = replacing {
-        bodies.insert(scope, body);
+    if let Replacing::Scope(scope, body) = replacing
+        && !super::grants::is_grants(scope)
+    {
+        sets.insert(scope, body);
     }
+    let bodies = route(baseline_document.language, &sets)?;
     let base = build_provider(baseline_document, Arc::clone(&catalog), app_context)?;
     if bodies.values().all(|body| body.trim().is_empty()) {
         return Ok(base);
@@ -278,10 +282,52 @@ pub(crate) fn effective(
         if body.trim().is_empty() {
             continue;
         }
-        let provider = scope_provider(baseline_document, body, &catalog, app_context)?;
-        routed.insert(scope.to_owned(), Arc::from(provider));
+        let provider = scope_provider(baseline_document, &body, &catalog, app_context)?;
+        routed.insert(scope, Arc::from(provider));
     }
     Ok(Box::new(ScopedProvider::new(Arc::from(base), routed)))
+}
+
+/// Return the policies deciding requests on each namespace's resources:
+/// its own set's policies on its types, with every other set's policies
+/// on its types (ADR-0046 §3). RLS sets are confined to their own types,
+/// so each is its namespace's alone.
+///
+/// # Errors
+///
+/// Returns the error of a Cedar set that doesn't parse.
+fn route(
+    language: PolicyLanguage,
+    sets: &BTreeMap<&str, &str>,
+) -> Result<BTreeMap<String, String>, EngineError> {
+    let mut bodies: BTreeMap<String, String> = BTreeMap::new();
+    for (scope, body) in sets {
+        let parts = match language {
+            PolicyLanguage::Cedar => interlaken_ir::security::policy_parts(body)?,
+            PolicyLanguage::Rls => Vec::new(),
+        };
+        let foreign = |ty: &Option<String>| {
+            ty.as_deref()
+                .and_then(super::grants::type_namespace)
+                .is_some_and(|n| n != *scope)
+        };
+        if !parts.iter().any(|p| foreign(&p.resource_type)) {
+            let own = bodies.entry((*scope).to_owned()).or_default();
+            own.push('\n');
+            own.push_str(body);
+            continue;
+        }
+        for part in parts {
+            let target = match part.resource_type.as_deref().and_then(super::grants::type_namespace) {
+                Some(namespace) => namespace.to_owned(),
+                None => (*scope).to_owned(),
+            };
+            let set = bodies.entry(target).or_default();
+            set.push('\n');
+            set.push_str(&part.text);
+        }
+    }
+    Ok(bodies)
 }
 
 /// Check that every policy in `body`, a set for namespace `scope` in

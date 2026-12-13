@@ -1650,6 +1650,7 @@ dependencies = [
  "cedar-policy",
  "corosensei",
  "proptest",
+ "serde_json",
  "smol_str",
  "stacker",
  "thiserror",

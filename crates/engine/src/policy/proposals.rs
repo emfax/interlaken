@@ -178,7 +178,13 @@ pub async fn submit_scoped_proposal(
     invariants: &str,
     proposer: &str,
 ) -> Result<i64, EngineError> {
-    if scope == crate::catalog::PUBLIC || !crate::catalog::namespace_exists(txn, scope).await? {
+    let namespace = super::grants::ScopeKind::of(scope).owner();
+    if namespace.is_some_and(|n| n == crate::catalog::PUBLIC)
+        || match namespace {
+            Some(n) => !crate::catalog::namespace_exists(txn, n).await?,
+            None => false,
+        }
+    {
         return Err(EngineError::InvalidDefinition(format!(
             "{scope} isn't a namespace that can have its own policies"
         )));
@@ -309,10 +315,25 @@ pub async fn activate(txn: &Txn, id: i64, confirmed_by: Option<&str>) -> Result<
             super::scopes::write_scope(txn, scope, version, &proposal.document.body).await?;
         }
     }
+    // Proposals for the same set are superseded, and those for the sets of
+    // namespaces whose types the new set's policies concern: they were
+    // verified against what those policies were (ADR-0046 §3).
+    let concerned: Vec<String> = match (&scope, proposal.document.language) {
+        (Some(scope), super::document::PolicyLanguage::Cedar) if !super::grants::is_grants(scope) => {
+            interlaken_ir::security::policy_parts(&proposal.document.body)?
+                .into_iter()
+                .filter_map(|p| p.resource_type.as_deref().and_then(super::grants::type_namespace).map(str::to_owned))
+                .filter(|n| n != scope)
+                .collect()
+        }
+        _ => Vec::new(),
+    };
     let table = table(txn, PROPOSALS_TABLE).await?;
     for mut other in pending_proposals(txn).await? {
-        // Only proposals for the same set are superseded.
-        if other.id != id && super::scopes::proposal_scope(txn, other.id).await? == scope {
+        let other_scope = super::scopes::proposal_scope(txn, other.id).await?;
+        let superseded = other_scope == scope
+            || other_scope.as_ref().is_some_and(|s| concerned.contains(s));
+        if other.id != id && superseded {
             other.state = ProposalState::Superseded;
             rows::update(txn, &table, &[Datum::Int8(other.id)], encode(&other)).await?;
         }

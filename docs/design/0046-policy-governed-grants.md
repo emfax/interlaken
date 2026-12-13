@@ -114,8 +114,37 @@ ADR-0042 §3's "DDL that crosses namespaces needs ownership of both" becomes: ne
 
 ## Implementation Phases
 
-- [ ] **Phase 1: Grants** - The `grant` request and its context, `Type` entities, `grants:N` scopes with the owner-only default, `admin`'s override, the record of grants, the checks on policy changes, memberships and foreign keys, and refusals. Confinement is lifted only for changes that pass.
-- [ ] **Phase 2: Effective policies across sets** - Per-type providers from every contributing set, the type-to-sets index, cache keys, staleness and impact analysis across scopes.
+- [x] **Phase 1: Grants** - The `grant` request and its context, `Type` entities, `grants:N` scopes with the owner-only default, `admin`'s override, the record of grants, the checks on policy changes, memberships and foreign keys, and refusals. Confinement is lifted only for changes that pass.
+
+  *As implemented (2026-12-13):*
+  - **Cedar side** (`interlaken_ir::security`, `cedar/grants.rs`):
+    - `policy_parts` splits a set into its policies, each with its resource type, effect, actions and text.
+    - `condition_types` lists the types a policy reads beyond its resource. It follows paths from `resource`, and from a `principal` constrained to a type, through reference attributes. It also counts `in`, `is`, `has`, entity literals and the principal constraint's group. An unconstrained principal's attributes aren't followed.
+    - `authorize_grant` evaluates the `grant` request with the principal's ancestors and the context, using Cedar's authorizer without schema validation.
+  - **What a namespace's set may hold:**
+    - Each policy must constrain its resource to a type in a namespace. An unconstrained resource, or a public type (whose policies belong in the baseline), fails the validation gate.
+    - Public types read in conditions need no grant.
+    - RLS sets stay confined to their own types.
+  - **When grants are checked:** as the session's principal, at verification (not recorded) and at activation (recorded). `admin`, or the owner of the type's namespace, passes. Anyone else needs the grant policies of `grants:N` and `grants` to permit it. A refusal is `42501` and applies nothing.
+  - **Grant policies** are scopes in the scopes table, submitted with `submit_scoped_policies("grants:N" | "grants")`.
+    - `grants:N` is changed by `N`'s owner, and each of its policies must be `resource == Type::"N::T"` for one of `N`'s types, unless `admin` applies it.
+    - `grants` is `admin`'s.
+    - Dropping a namespace drops its `grants:N`.
+  - **Memberships:**
+    - Declared by the owner of the edges' and closure's namespace. A group in another namespace is a `membership` grant. The member type grants nothing.
+    - Dropped by the owner of the edges' namespace.
+  - **Foreign keys and entity attributes:**
+    - A foreign key to another namespace's table is a `condition` grant on the types declared over that table. If no type is declared over it, it needs that table's owner.
+    - An entity attribute referencing another namespace's type is a `condition` grant.
+  - **The record:** `engine_grants` is keyed by scope, type, kind and actions, and keeps the latest principal and time. `Session::recorded_grants` reads it.
+  - **Tests:** `crates/engine/tests/grants.rs` (6 tests); `scoped_policies.rs`'s confinement test now expects `42501` for another namespace's type.
+- [x] **Phase 2: Effective policies across sets** - Per-type providers from every contributing set, the type-to-sets index, cache keys, staleness and impact analysis across scopes.
+
+  *As implemented (2026-12-13):*
+  - **Routing:** `effective` sends each Cedar policy to the namespace of its resource type. Namespace `N`'s provider is the baseline, `N`'s set, and every other set's policies on `N`'s types. Grant scopes never decide requests.
+  - **No separate type-to-sets index:** routing is recomputed whenever a provider is built. Providers were already cached by the versions of every set, so that key covers every contributing set.
+  - **Staleness:** activating a set supersedes pending proposals for its own scope, and for the namespaces its permits and forbids concern. Policies that only read another namespace's types in conditions don't supersede that namespace's proposals.
+  - **Impact analysis** compares the whole effective providers, so it covers the other namespaces' types.
 - [ ] **Phase 3: Memberships from several namespaces** - Per-source edges and closures, unioned reads, composition per combination, independent drops.
 - [ ] **Phase 4: Revoking** - Revocation as a proposal in the granted set.
 
