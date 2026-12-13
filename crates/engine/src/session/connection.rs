@@ -128,7 +128,7 @@ async fn may_change_scope(step: &Step<'_>, scope: &str) -> Result<(), EngineErro
 
 /// Check that the principal may grant what proposal `proposal` grants on
 /// other namespaces' types, recording the grants if `record` (ADR-0046).
-async fn may_grant(step: &Step<'_>, proposal: i64, record: bool) -> Result<(), EngineError> {
+async fn may_grant(step: &Step<'_>, grantor: Option<&EntityUid>, proposal: i64, record: bool) -> Result<(), EngineError> {
     let Some(scope) = crate::policy::proposal_scope(step.txn, proposal).await? else {
         return Ok(());
     };
@@ -148,13 +148,13 @@ async fn may_grant(step: &Step<'_>, proposal: i64, record: bool) -> Result<(), E
             ) else {
                 return Ok(());
             };
-            grant(step, namespace, &wanted, record).await
+            grant(step, grantor, namespace, &wanted, record).await
         }
         _ => crate::policy::check_grant_set(
             document.language,
             &scope,
             &document.body,
-            step.privileges.admin,
+            step.privileges.admin && grantor.is_none(),
         ),
     }
 }
@@ -163,13 +163,25 @@ async fn may_grant(step: &Step<'_>, proposal: i64, record: bool) -> Result<(), E
 /// recording the grants if `record` (ADR-0046).
 async fn grant(
     step: &Step<'_>,
+    grantor: Option<&EntityUid>,
     from: &str,
     wanted: &[crate::policy::Wanted],
     record: bool,
 ) -> Result<(), EngineError> {
-    let applier = crate::policy::Applier {
-        principal: &step.context.principal,
-        admin: step.privileges.admin,
+    let applier = match grantor {
+        None => crate::policy::Applier {
+            principal: &step.context.principal,
+            admin: step.privileges.admin,
+        },
+        Some(_) if !step.privileges.admin => {
+            return Err(EngineError::PermissionDenied(
+                "granting as another principal requires the admin privilege".into(),
+            ));
+        }
+        Some(grantor) => crate::policy::Applier {
+            principal: grantor,
+            admin: false,
+        },
     };
     crate::policy::check_grants(step.txn, step.catalog.as_ref(), applier, from, wanted, record).await
 }
@@ -277,6 +289,9 @@ pub struct Session {
     attribution: Option<Arc<str>>,
     /// The namespaces unqualified names are looked up in (ADR-0042).
     search_path: Vec<String>,
+    /// Who grants on other namespaces' types, if not the session's
+    /// principal (ADR-0046 §1).
+    grantor: Option<EntityUid>,
 }
 
 impl Session {
@@ -292,7 +307,20 @@ impl Session {
             finishing: None,
             usage: Usage::default(),
             search_path: vec![crate::catalog::PUBLIC.to_owned()],
+            grantor: None,
         }
+    }
+
+    /// Check grants on other namespaces' types as `grantor` instead of the
+    /// session's principal, and record them as its (ADR-0046 §1): an
+    /// embedder applying a change for someone, such as an App installed by
+    /// a user, applies it with its own session and grants as that user.
+    /// The grantor's right to grant is all that counts: the session's
+    /// `admin` privilege doesn't pass the checks for it. Only an `admin`
+    /// session may grant as another principal; `None` goes back to the
+    /// session's principal.
+    pub fn set_grantor(&mut self, grantor: Option<EntityUid>) {
+        self.grantor = grantor;
     }
 
     /// Set the namespaces unqualified names are looked up in, in order
@@ -1271,6 +1299,7 @@ impl Session {
     ///
     /// As for [`Session::create_table`] (see [`catalog::declare_entity`]).
     pub async fn declare_entity(&mut self, spec: &EntitySpec) -> Result<(), EngineError> {
+        let grantor = self.grantor.clone();
         self.run(Kind::Catalog, async |step: &Step<'_>| {
             let table = existing(step, ObjectKind::Table, &spec.table).await?;
             let name = child_name(catalog::namespace_of(&table), &spec.name)?;
@@ -1290,7 +1319,7 @@ impl Session {
                     attribute.references = Some(target);
                 }
             }
-            grant(step, catalog::namespace_of(&table), &wanted, true).await?;
+            grant(step, grantor.as_ref(), catalog::namespace_of(&table), &wanted, true).await?;
             let spec = EntitySpec {
                 name,
                 table,
@@ -1350,6 +1379,7 @@ impl Session {
     ///
     /// As for [`Session::create_table`] (see [`catalog::declare_membership`]).
     pub async fn declare_membership(&mut self, spec: &MembershipSpec) -> Result<(), EngineError> {
+        let grantor = self.grantor.clone();
         self.run(Kind::Catalog, async |step: &Step<'_>| {
             let spec = MembershipSpec {
                 member: existing(step, ObjectKind::Entity, &spec.member).await?,
@@ -1363,7 +1393,7 @@ impl Session {
             let from = catalog::namespace_of(&spec.edges);
             may_change(step, &[from, catalog::namespace_of(&spec.closure)]).await?;
             let wanted = [crate::policy::Wanted::of(&spec.group, "membership")];
-            grant(step, from, &wanted, true).await?;
+            grant(step, grantor.as_ref(), from, &wanted, true).await?;
             catalog::declare_membership(step.txn, &spec).await
         })
         .await
@@ -1413,6 +1443,7 @@ impl Session {
     /// As for [`Session::create_table`] (see [`catalog::create_foreign_key`]),
     /// and [`EngineError::ForeignKey`] if an existing row violates it.
     pub async fn create_foreign_key(&mut self, spec: &ForeignKeySpec) -> Result<(), EngineError> {
+        let grantor = self.grantor.clone();
         self.run(Kind::Catalog, async |step: &Step<'_>| {
             let table = existing(step, ObjectKind::Table, &spec.table).await?;
             let references = existing(step, ObjectKind::Table, &spec.references).await?;
@@ -1430,7 +1461,7 @@ impl Session {
                 if wanted.is_empty() {
                     may_change(step, &[catalog::namespace_of(&references)]).await?;
                 }
-                grant(step, from, &wanted, true).await?;
+                grant(step, grantor.as_ref(), from, &wanted, true).await?;
             }
             let spec = ForeignKeySpec {
                 name,
@@ -1672,12 +1703,13 @@ impl Session {
     ///
     /// As for [`Session::grant`].
     pub async fn verify_policies(&mut self, proposal: i64) -> Result<Vec<GateResult>, EngineError> {
+        let grantor = self.grantor.clone();
         let verifier = format!("{}", self.context.principal);
         let base = self.context.clone();
         let result = self
             .run(Kind::Policy, async |step: &Step<'_>| {
                 may_change_policies(step, proposal).await?;
-                may_grant(step, proposal, false).await?;
+                may_grant(step, grantor.as_ref(), proposal, false).await?;
                 let catalog: Arc<dyn interlaken_ir::catalog::Catalog> = step.catalog.clone();
                 verify_locally(step.txn, catalog, proposal, &verifier, &base).await
             })
@@ -1699,11 +1731,12 @@ impl Session {
         proposal: i64,
         confirm: bool,
     ) -> Result<i64, EngineError> {
+        let grantor = self.grantor.clone();
         let confirmed_by = confirm.then(|| format!("{}", self.context.principal));
         let result = self
             .run(Kind::Policy, async |step: &Step<'_>| {
                 may_change_policies(step, proposal).await?;
-                may_grant(step, proposal, true).await?;
+                may_grant(step, grantor.as_ref(), proposal, true).await?;
                 activate(step.txn, proposal, confirmed_by.as_deref()).await
             })
             .await;

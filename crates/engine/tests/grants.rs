@@ -317,3 +317,31 @@ async fn references_are_grants() {
     refused(session(&engine, user(2)).drop_membership("User", "crm.Contact").await);
     app.drop_membership("User", "crm.Contact").await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Assert an `admin` session granting as another principal is held to that
+/// principal's right to grant, and records the grant as theirs; only an
+/// `admin` session may grant as someone else.
+async fn admin_grants_as_its_grantor() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = database(dir.path()).await;
+    let mut root = session(&engine, admin());
+    root.set_grantor(Some(user(1)));
+    refused(scoped(&mut root, "app", READ_CONTACTS).await);
+    assert_eq!(count(&engine, user(1), "crm.contacts").await, 0, "nothing applied");
+
+    scoped(&mut session(&engine, user(2)), "grants:crm", CRM_GRANTS).await.unwrap();
+    scoped(&mut root, "app", READ_CONTACTS).await.unwrap();
+    assert_eq!(count(&engine, user(1), "crm.contacts").await, 3);
+    let grants = root.recorded_grants().await.unwrap();
+    assert_eq!(grants[0].principal, user(1).to_string(), "the grant is the grantor's");
+
+    // A grantor who may not grant gets nothing through admin's session.
+    root.set_grantor(Some(user(3)));
+    refused(scoped(&mut root, "app", r#"permit (principal, action == Action::"update", resource is crm::Contact);"#).await);
+
+    // Only admin grants as someone else.
+    let mut app = session(&engine, user(1));
+    app.set_grantor(Some(user(2)));
+    refused(scoped(&mut app, "app", READ_CONTACTS).await);
+}

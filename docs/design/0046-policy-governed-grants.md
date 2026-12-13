@@ -137,6 +137,7 @@ ADR-0042 §3's "DDL that crosses namespaces needs ownership of both" becomes: ne
     - A foreign key to another namespace's table is a `condition` grant on the types declared over that table. If no type is declared over it, it needs that table's owner.
     - An entity attribute referencing another namespace's type is a `condition` grant.
   - **The record:** `engine_grants` is keyed by scope, type, kind and actions, and keeps the latest principal and time. `Session::recorded_grants` reads it.
+  - **Granting as someone else** (added 2026-12-14): `Session::set_grantor(Some(principal))` makes grant checks use that principal, with its ancestors and owned namespaces, instead of the session's. The session's `admin` privilege doesn't pass the checks for it, and grants are recorded as the grantor's. Only an `admin` session may set one. An embedder applies a change with its own session and grants as the person it's applying it for: Terbo installs Apps through its admin session and grants as the installing user (Terbo ADR-0038).
   - **Tests:** `crates/engine/tests/grants.rs` (6 tests); `scoped_policies.rs`'s confinement test now expects `42501` for another namespace's type.
 - [x] **Phase 2: Effective policies across sets** - Per-type providers from every contributing set, the type-to-sets index, cache keys, staleness and impact analysis across scopes.
 
