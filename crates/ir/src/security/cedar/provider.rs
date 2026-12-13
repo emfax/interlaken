@@ -265,11 +265,15 @@ fn entities_in(value: &SecValue, out: &mut Vec<EntityUid>) {
 }
 
 /// Stack left, as `stacker` measures it, below which Cedar runs on a
-/// stack of its own. Cedar refuses to evaluate with under 100 KiB left.
-const CEDAR_RED_ZONE: usize = 256 * 1024;
+/// stack of its own. Cedar refuses to evaluate with under 100 KiB left, and
+/// fails (so denies) if it reaches that mid-evaluation: an unoptimized
+/// build's partial evaluation of a request on a type with memberships can
+/// use well over 150 KiB, so starting with 256 KiB left denied writes
+/// policies allow.
+const CEDAR_RED_ZONE: usize = 1024 * 1024;
 
 /// The size of the stack Cedar runs on when the current one is short.
-const CEDAR_STACK: usize = 2 * 1024 * 1024;
+const CEDAR_STACK: usize = 4 * 1024 * 1024;
 
 /// Run `f`, which calls into Cedar, on a stack `stacker` can measure.
 ///
