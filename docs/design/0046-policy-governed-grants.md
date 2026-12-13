@@ -1,11 +1,11 @@
 ---
 id: 0046
 title: Policy-Governed Grants
-status: proposal  # proposal | accepted | implemented | superseded
+status: accepted  # proposal | accepted | implemented | superseded
 tags: [policies, namespaces, cedar, security]
 feature-flag:
 created: 2026-12-13
-accepted:
+accepted: 2026-12-13
 implemented:
 spec-sections: []
 superseded-by:
@@ -15,7 +15,7 @@ superseded-by:
 
 ## Status
 
-Proposal. Replaces ADR-0042 §4's confinement and narrows §3's rule on DDL across namespaces. Asked for by Terbo ADR-0035 (the Platform's customers editing their own parties records) and Terbo ADR-0038 (granting across Apps).
+Accepted (2026-12-13). Nothing is built yet. Replaces ADR-0042 §4's confinement and narrows §3's rule on DDL across namespaces. Asked for by Terbo ADR-0035 (the Platform's customers editing their own parties records) and Terbo ADR-0038 (granting across Apps).
 
 ## Summary
 
