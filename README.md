@@ -34,6 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ColumnSpec::new("title", parse_type("text")?),
             ],
             primary_key: vec!["id".into()],
+            backup: Default::default(),
         })
         .await?;
 

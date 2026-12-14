@@ -25,6 +25,7 @@ session
             ColumnSpec::new("tags", parse_type("(option (array text))")?),
         ],
         primary_key: vec!["id".into()],
+        backup: Default::default(),
     })
     .await?;
 # Ok(())
@@ -52,6 +53,10 @@ A `TableSpec`, or the parts of `create-table`, has:
   - One or more of the columns, in key order. Every table has a primary key.
   - Primary key columns never hold NULL, whatever their declared type.
   - Arrays and `jsonb` can't be key columns.
+- **`backup`:** `TableBackup::Main` (the default) or `TableBackup::Separate`, written `:backup separate` in `create-table`. It's fixed when the table is created.
+  - A separately backed-up table's rows replicate and commit with everything else, but stay out of `Engine::backup` and the log archive. `Engine::backup_separate` exports them alone, for backups kept with their own retention, and a restore adds one with `Restored::add_separate`.
+  - Use it for data that has to leave every backup sooner than the rest, such as encryption keys whose deletion erases what they encrypted.
+  - Foreign keys don't cross between the two kinds (`42P16`), and change feeds over a separate table are refused (`0A000`).
 
 Types the engine can't store fail with `42P16`: records, entity references and arrays of arrays. A duplicate table name fails with `42P07`.
 

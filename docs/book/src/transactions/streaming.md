@@ -20,6 +20,7 @@
 #         ColumnSpec::new("title", parse_type("(option text)")?),
 #     ],
 #     primary_key: vec!["id".into()],
+#     backup: Default::default(),
 # }).await?;
 let mut stream = session
     .query_stream("(plan (project (get docs :as d) d.id d.title))", Vec::new())

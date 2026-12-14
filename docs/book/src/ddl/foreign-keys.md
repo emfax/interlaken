@@ -21,6 +21,7 @@ A foreign key says that some columns of one table hold a key of another table, o
 #     name: "users".into(),
 #     columns: vec![ColumnSpec::new("id", parse_type("int8")?)],
 #     primary_key: vec!["id".into()],
+#     backup: Default::default(),
 # }).await?;
 # session.create_table(&TableSpec {
 #     name: "folders".into(),
@@ -30,6 +31,7 @@ A foreign key says that some columns of one table hold a key of another table, o
 #         ColumnSpec::new("parent", parse_type("(option int8)")?),
 #     ],
 #     primary_key: vec!["id".into()],
+#     backup: Default::default(),
 # }).await?;
 // Deletes of a user or folder find the rows that refer to it through these.
 for (name, column) in [("folders_owner", "owner"), ("folders_parent", "parent")] {

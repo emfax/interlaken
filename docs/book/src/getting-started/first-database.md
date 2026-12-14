@@ -28,6 +28,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ColumnSpec::new("pinned", parse_type("(option bool)")?),
                 ],
                 primary_key: vec!["id".into()],
+                backup: Default::default(),
             })
             .await?;
 

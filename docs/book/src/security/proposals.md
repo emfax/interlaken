@@ -20,6 +20,7 @@ Policies decide who can see what, so a careless change can expose data or lock e
 #     name: name.into(),
 #     columns: columns.iter().map(|(n, t)| ColumnSpec::new(*n, parse_type(t).unwrap())).collect(),
 #     primary_key: vec!["id".into()],
+#     backup: Default::default(),
 # };
 # session.create_table(&table("users", &[("id", "int8"), ("dept", "(option text)")])).await?;
 # session.create_table(&table("docs", &[("id", "int8"), ("owner", "(option int8)")])).await?;

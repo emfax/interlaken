@@ -34,6 +34,7 @@ A savepoint marks a point in a transaction that can be rolled back to without ab
 #         ColumnSpec::new("name", parse_type("text")?),
 #     ],
 #     primary_key: vec!["id".into()],
+#     backup: Default::default(),
 # }).await?;
 session.begin(TxnOptions::default()).await?;
 session.query(r#"(plan (insert users (values (columns id name) (row 1 "ada")) (columns id name)))"#, Vec::new()).await?;

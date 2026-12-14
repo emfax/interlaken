@@ -24,6 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ColumnSpec::new("value", parse_type("int8")?),
         ],
         primary_key: vec!["name".into()],
+        backup: Default::default(),
     };
     alice.create_table(&spec).await?;
 

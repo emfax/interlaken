@@ -38,6 +38,7 @@ Either costs only a wait on the local member. `Freshness::Fresh` (see [Running a
 #         ColumnSpec::new("qty", parse_type("int8")?),
 #     ],
 #     primary_key: vec!["id".into()],
+#     backup: Default::default(),
 # }).await?;
 let written = session
     .query("(plan (insert orders (values (columns a b) (row 1 5)) (columns id qty)))", Vec::new())
@@ -79,6 +80,7 @@ reader.commit().await?;
 #         ColumnSpec::new("qty", parse_type("int8")?),
 #     ],
 #     primary_key: vec!["id".into()],
+#     backup: Default::default(),
 # }).await?;
 let mut feed = engine.changes(ChangeFilter::tables(["orders"]), None).await?;
 session

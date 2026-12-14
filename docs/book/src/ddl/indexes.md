@@ -24,6 +24,7 @@ Every table is stored in primary key order. A secondary index stores the table's
 #         ColumnSpec::new("slug", parse_type("(option text)")?),
 #     ],
 #     primary_key: vec!["id".into()],
+#     backup: Default::default(),
 # }).await?;
 session
     .create_index(&IndexSpec {

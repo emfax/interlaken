@@ -63,6 +63,7 @@ There are no conversions between variants: pass `Datum::Int8` for an `int8` para
 #         ColumnSpec::new("name", parse_type("text")?),
 #     ],
 #     primary_key: vec!["id".into()],
+#     backup: Default::default(),
 # }).await?;
 # session.query(r#"(plan (insert users (values (columns id name) (row 1 "ada") (row 2 "bob")) (columns id name)))"#, Vec::new()).await?;
 let by_id = session

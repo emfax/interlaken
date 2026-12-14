@@ -21,6 +21,7 @@ Declaring an entity type puts its table under policy control. Read [The security
 #     name: name.into(),
 #     columns: columns.iter().map(|(n, t)| ColumnSpec::new(*n, parse_type(t).unwrap())).collect(),
 #     primary_key: key.iter().map(|k| (*k).into()).collect(),
+#     backup: Default::default(),
 # };
 # session.create_table(&table("users", &[("id", "int8"), ("name", "text"), ("dept", "(option text)")], &["id"])).await?;
 # session.create_table(&table("groups", &[("id", "int8"), ("name", "text")], &["id"])).await?;

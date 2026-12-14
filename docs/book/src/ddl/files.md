@@ -26,6 +26,7 @@ File content is stored in chunks of up to 1 MiB, written and read as streams, so
 #     name: "users".into(),
 #     columns: vec![ColumnSpec::new("id", parse_type("int8")?)],
 #     primary_key: vec!["id".into()],
+#     backup: Default::default(),
 # }).await?;
 # session.declare_entity(&EntitySpec {
 #     name: "User".into(), table: "users".into(), key: "id".into(), attributes: Vec::new(),

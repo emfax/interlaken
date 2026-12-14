@@ -21,6 +21,7 @@ use interlaken_storage::{Isolation, TxnOptions};
 #         ColumnSpec::new("balance", parse_type("int8")?),
 #     ],
 #     primary_key: vec!["id".into()],
+#     backup: Default::default(),
 # }).await?;
 # session.query("(plan (insert accounts (values (columns id balance) (row 1 100) (row 2 0)) (columns id balance)))", Vec::new()).await?;
 

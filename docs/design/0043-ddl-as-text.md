@@ -38,7 +38,7 @@ SQL DDL stays with the SQL front end, which can lower into the same operations.
 
 | Operation | Spec |
 | --- | --- |
-| `create_table`, `drop_table` | `TableSpec { name, columns, primary_key }` |
+| `create_table`, `drop_table` | `TableSpec { name, columns, primary_key, backup: Default::default() }` |
 | `add_column` | `ColumnSpec { name, ty }`; the type must be optional |
 | `create_index`, `drop_index` | `IndexSpec { name, table, columns: Vec<IndexKey>, unique, nones_distinct }` |
 | `declare_entity`, `drop_entity` | `EntitySpec { name, table, key, attributes }` |
