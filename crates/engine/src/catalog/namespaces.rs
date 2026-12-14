@@ -259,18 +259,11 @@ pub async fn drop_namespace(txn: &Txn, name: &str, cascade: bool) -> Result<(), 
         // Later steps read what earlier ones changed.
         txn.next_statement();
     }
-    // A source of a membership other namespaces also declare takes its
-    // edges out of their closures first, while every membership they
-    // compose with is still declared (ADR-0046 §4).
+    // Each source takes its edges out of every closure first, while every
+    // membership they compose with is still declared, so other
+    // namespaces' closures keep no paths of its (ADR-0046 §4).
     for (member, group, edges) in &memberships {
-        let survives = all_sources.iter().any(|row| {
-            text_at(row, 0).is_ok_and(|m| m == member)
-                && text_at(row, 1).is_ok_and(|g| g == group)
-                && !memberships.iter().any(|(m, g, e)| m == member && g == group && super::tables::int4_at(row, 2).is_ok_and(|id| id == *e))
-        });
-        if survives {
-            super::ddl::retract_membership_source(txn, member, group, *edges).await?;
-        }
+        Box::pin(super::ddl::retract_membership_source(txn, member, group, *edges)).await?;
     }
     for (member, group, edges) in &memberships {
         super::ddl::drop_membership(txn, member, group, *edges).await?;

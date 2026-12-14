@@ -496,27 +496,30 @@ pub async fn declare_membership(txn: &Txn, spec: &MembershipSpec) -> Result<bool
     Ok(true)
 }
 
-/// Fill the closure table of the membership source of `member` in `group`
-/// whose edges are `edges`, just declared as another source: a copy of the
-/// first source's closure, then its own edges counted in every source's
-/// (ADR-0046 §4).
+/// Fill the closures for the membership source of `member` in `group`
+/// whose edges are `edges`, just declared: for another source of a
+/// declared membership (`mirror`), a copy of the first source's closure;
+/// then, for any source, its existing edges counted in every closure they
+/// reach (ADR-0046 §4), as inserting them would.
 ///
 /// # Errors
 ///
 /// Returns [`EngineError::Exec`] if the closure table isn't empty, an edge
 /// would close a cycle, or a membership its edges compose into isn't
 /// declared; or storage's error.
-pub(crate) async fn seed_membership_source(txn: &Txn, member: &str, group: &str, edges: &str) -> Result<(), EngineError> {
+pub(crate) async fn seed_membership_source(txn: &Txn, member: &str, group: &str, edges: &str, mirror: bool) -> Result<(), EngineError> {
     txn.next_statement();
-    let ir = super::load_catalog(txn).await?;
+    let ir = declared(txn).await?;
     let sources = ir.membership_sources(&interlaken_ir::Ident::new(member), &interlaken_ir::Ident::new(group));
     let edges_id = user_table(txn, edges).await?.id().get();
     let source = sources
         .iter()
         .find(|m| i64::from(m.edges.get()) == i64::from(edges_id))
         .ok_or_else(|| invalid(format!("the membership of {member} in {group} has no source with edges {edges}")))?;
-    interlaken_exec::copy_closure(txn, &ir, &sources[0], source).await?;
-    txn.next_statement();
+    if mirror {
+        interlaken_exec::copy_closure(txn, &ir, &sources[0], source).await?;
+        txn.next_statement();
+    }
     interlaken_exec::count_edges(txn, &ir, source, true, memory()).await?;
     txn.next_statement();
     Ok(())
@@ -524,21 +527,31 @@ pub(crate) async fn seed_membership_source(txn: &Txn, member: &str, group: &str,
 
 /// Take the edges of the membership source of `member` in `group` whose
 /// edges table has id `edges` out of every closure they reach, as deleting
-/// them would: before it's dropped while other sources remain, whose
-/// closures would otherwise keep its paths (ADR-0046 §4).
+/// them would: before it's dropped, so no closure keeps its paths, its own
+/// included (ADR-0046 §4).
 ///
 /// # Errors
 ///
 /// Returns [`EngineError::Exec`] if a closure is inconsistent with its
 /// edges, or storage's error.
 pub(crate) async fn retract_membership_source(txn: &Txn, member: &str, group: &str, edges: i32) -> Result<(), EngineError> {
-    let ir = super::load_catalog(txn).await?;
+    let ir = declared(txn).await?;
     let sources = ir.membership_sources(&interlaken_ir::Ident::new(member), &interlaken_ir::Ident::new(group));
     if let Some(source) = sources.iter().find(|m| i64::from(m.edges.get()) == i64::from(edges)) {
         interlaken_exec::count_edges(txn, &ir, source, false, memory()).await?;
         txn.next_statement();
     }
     Ok(())
+}
+
+/// Load the catalog as a DDL statement has left it: a declaration the
+/// catalog rejects (an undeclared type, a column of the wrong type) is an
+/// invalid definition, as when the catalog is reloaded after it.
+async fn declared(txn: &Txn) -> Result<interlaken_ir::catalog::InMemoryCatalog, EngineError> {
+    super::load_catalog(txn).await.map_err(|e| match e {
+        EngineError::Catalog(message) => invalid(message),
+        other => other,
+    })
 }
 
 /// The memory budget of a membership change's closure maintenance.
@@ -548,8 +561,10 @@ fn memory() -> std::sync::Arc<interlaken_exec::QueryMemory> {
 
 /// Remove the source of a membership whose edges table has id `edges`; its
 /// tables stay. If it was the first source, the next one's closure, a
-/// mirror of it, becomes the one read. Its edges' paths stay in the other
-/// sources' closures unless [`retract_membership_source`] took them out.
+/// mirror of it, becomes the one read. Its edges' paths stay in the
+/// closures unless [`retract_membership_source`] took them out first. With
+/// other sources left, its closure table, which mirrored their paths too,
+/// is emptied, so it may be declared again.
 ///
 /// # Errors
 ///
@@ -579,6 +594,23 @@ pub async fn drop_membership(txn: &Txn, member: &str, group: &str, edges: i32) -
         }
     } else {
         rows::delete(txn, &super::tables::membership_mirrors(txn).await?, &mirror_key(&sources[position])).await?;
+    }
+    if sources.len() > 1 {
+        let closure = super::tables::int4_at(&sources[position], 5)?;
+        if let Some(table) = catalog::tables(txn).await?.into_iter().find(|t| t.id().get() == closure) {
+            let mut scan = RowScan::prefix(Vec::new());
+            loop {
+                let batch = rows::scan(txn, &table, &scan).await?;
+                for row in &batch.rows {
+                    let key: Vec<Datum> = table.primary_key().iter().map(|&c| row[c].clone()).collect();
+                    rows::delete(txn, &table, &key).await?;
+                }
+                match batch.resume {
+                    Some(resume) => scan.resume = Some(resume),
+                    None => break,
+                }
+            }
+        }
     }
     bump_schema_version(txn).await?;
     Ok(())

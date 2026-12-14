@@ -1394,12 +1394,13 @@ impl Session {
             may_change(step, &[from, catalog::namespace_of(&spec.closure)]).await?;
             let wanted = [crate::policy::Wanted::of(&spec.group, "membership")];
             grant(step, grantor.as_ref(), from, &wanted, true).await?;
-            // Another namespace's source of a declared membership starts
-            // with the closure as it stands, plus its own edges (ADR-0046 §4).
-            if catalog::declare_membership(step.txn, &spec).await? {
-                catalog::seed_membership_source(step.txn, &spec.member, &spec.group, &spec.edges).await?;
-            }
-            Ok(())
+            // Its existing edges count, and another namespace's source of a
+            // declared membership starts with the closure as it stands
+            // (ADR-0046 §4).
+            let mirror = catalog::declare_membership(step.txn, &spec).await?;
+            // Boxed: loading the catalog and maintaining closures make a
+            // large future, which every DDL statement's would carry.
+            Box::pin(catalog::seed_membership_source(step.txn, &spec.member, &spec.group, &spec.edges, mirror)).await
         })
         .await
     }
@@ -1458,10 +1459,9 @@ impl Session {
                 }
             };
             may_change(step, &[catalog::namespace_of(&name)]).await?;
-            if sources.len() > 1 {
-                // Its paths go from the closures the others keep.
-                catalog::retract_membership_source(step.txn, &member, &group, edges).await?;
-            }
+            // Its paths go from every closure, so declaring it again
+            // starts from its edges.
+            Box::pin(catalog::retract_membership_source(step.txn, &member, &group, edges)).await?;
             catalog::drop_membership(step.txn, &member, &group, edges).await
         })
         .await

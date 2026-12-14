@@ -218,3 +218,21 @@ async fn the_first_source_can_go() {
     let rows = session(&engine, admin()).query("(plan (get portal.closure2))", Vec::new()).await.unwrap();
     assert_eq!(rows.row_count(), 0, "portal's closure holds nothing of hr's");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Assert dropping a membership's only source takes its paths away, and
+/// declaring it again over the same edges counts them.
+async fn a_source_declared_again_counts_its_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = database(dir.path()).await;
+    let mut root = session(&engine, admin());
+    root.declare_membership(&source("portal")).await.unwrap();
+    link(&engine, "portal", &[(1, 1), (2, 1)]).await;
+    assert_eq!(contacts(&engine, 2).await, [1]);
+    root.drop_membership("User", "crm.Contact").await.unwrap();
+    assert!(closure(&engine, "portal").await.is_empty(), "its paths are gone");
+    root.declare_membership(&source("portal")).await.unwrap();
+    assert_eq!(contacts(&engine, 1).await, [1]);
+    assert_eq!(contacts(&engine, 2).await, [1]);
+    assert_eq!(closure(&engine, "portal").await.len(), 2);
+}

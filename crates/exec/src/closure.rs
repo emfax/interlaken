@@ -780,8 +780,8 @@ async fn stored_table(txn: &Txn, catalog: &dyn Catalog, table: TableId) -> Resul
 /// Add (`add`) or take away every edge in membership source `source`'s
 /// edges table to or from the closures they reach, as inserting or
 /// deleting them would (ADR-0046 §4): when a source is declared over
-/// existing edges, or dropped. `catalog` must hold `source`, and every
-/// membership the edges compose with.
+/// existing edges, or dropped. `catalog` must hold `source`, and, unless
+/// there are no edges, every membership they compose with.
 ///
 /// # Errors
 ///
@@ -796,6 +796,14 @@ pub async fn count_edges(
     add: bool,
     memory: Arc<QueryMemory>,
 ) -> Result<(), ExecError> {
+    let (table, _) = stored_table(txn, catalog, source.edges).await?;
+    rows::register_scan_dependency(txn, &table, None, &[])?;
+    // No edges, nothing to count: and the memberships they'd compose with
+    // may not be declared yet, as a migration declares them in turn.
+    let first = rows::scan(txn, &table, &RowScan::prefix(Vec::new())).await?;
+    if first.rows.is_empty() && first.resume.is_none() {
+        return Ok(());
+    }
     let Some(mut plan) = ClosurePlan::for_table(catalog, source.edges)? else {
         return Err(ExecError::Catalog(format!(
             "no membership has the edges of {} in {}",
@@ -806,8 +814,6 @@ pub async fn count_edges(
     plan.hierarchies
         .retain(|h| h.member == source.member && h.group == source.group && h.edge_columns == columns);
     let mut maintainer = Maintainer::new(Arc::new(plan), Reservation::new(memory, "ClosureMaintenance", None));
-    let (table, _) = stored_table(txn, catalog, source.edges).await?;
-    rows::register_scan_dependency(txn, &table, None, &[])?;
     let mut scan = RowScan::prefix(Vec::new());
     loop {
         let batch = rows::scan(txn, &table, &scan).await?;
