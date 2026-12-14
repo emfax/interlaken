@@ -427,6 +427,89 @@ async fn archived_logs_restore_to_a_commit() {
 
 #[cfg(feature = "cluster")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// Assert archived entries carry no writes to separately backed-up tables
+/// (ADR-0045 §4): a transaction writing only them archives as an empty
+/// one, so a replay onto a main backup still reaches every commit, and
+/// never creates a separate row.
+async fn archives_leave_separate_tables_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let members = archiving::cluster(dir.path(), 1_000_000).await;
+    let leader = &members[0];
+    let mut root = session(leader, admin());
+    root.execute_script(
+        "(create-table items (column id int8) (column v text) (primary-key id))
+         (create-table secrets (column id int8) (column v text) (primary-key id) :backup separate)",
+    )
+    .await
+    .unwrap();
+    let follower = &members[2];
+    follower
+        .wait_visible(leader.visible_ts(), std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    let mut backup = follower.backup(1 << 20).await.unwrap();
+    let mut chunks = Vec::new();
+    while let Some(chunk) = backup.next().await.unwrap() {
+        chunks.push(chunk);
+    }
+    let write = |table: &str, id: i64| {
+        format!("(plan (insert {table} (values (columns a b) (row {id} \"SECRET-{table}-{id}\")) (columns id v)))")
+    };
+    for id in 0..5 {
+        root.begin(interlaken_storage::TxnOptions::default()).await.unwrap();
+        root.query(&write("items", id), Vec::new()).await.unwrap();
+        root.query(&write("secrets", id), Vec::new()).await.unwrap();
+        root.commit().await.unwrap();
+        root.query(&write("secrets", id + 100), Vec::new()).await.unwrap();
+    }
+    let last = leader.visible_ts();
+    follower
+        .wait_visible(last, std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    let node = follower.cluster().unwrap().node();
+    let target = leader.cluster_status().unwrap().applied_index.unwrap_or(0);
+    let mut status = node.archive_status().await.unwrap();
+    for _ in 0..100 {
+        if status.applied >= target {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        status = node.archive_status().await.unwrap();
+    }
+    let batches: Vec<Vec<u8>> = node
+        .archive_entries(status.purged + 1, usize::MAX)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.batch)
+        .collect();
+    let archived = batches.concat();
+    let has = |text: &str| archived.windows(text.len()).any(|w| w == text.as_bytes());
+    assert!(has("SECRET-items-4"), "main writes are archived");
+    assert!(!has("SECRET-secrets"), "separate writes aren't");
+
+    let path = dir.path().join("restored");
+    let mut restoring = Engine::begin_restore(&path, &options()).unwrap();
+    for chunk in chunks {
+        restoring.push(chunk).await.unwrap();
+    }
+    let mut restored = restoring.finish_into().await.unwrap();
+    for batch in batches {
+        restored.replay(batch, interlaken_engine::CommitTs::from_raw(u64::MAX)).await.unwrap();
+    }
+    assert_eq!(restored.close().await.unwrap(), last, "every commit, none missing");
+    let restored = Engine::open(&path, options()).await.unwrap();
+    assert_eq!(count(&restored).await, 5);
+    let secrets = session(&restored, admin())
+        .query("(plan (get secrets))", Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(secrets.row_count(), 0);
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 /// Assert an archive further behind than the backlog doesn't stop purging:
 /// the gap is recorded, and resetting the archive forgets it.
 async fn archive_backlogs_are_bounded() {

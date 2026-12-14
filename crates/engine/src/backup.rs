@@ -8,22 +8,37 @@
 //! [`Engine::open`], or bootstraps a new cluster with
 //! `Engine::open_cluster`: a backup carries no replica state, so the
 //! restored database is nobody's member until it is opened.
+//!
+//! Separately backed-up tables (ADR-0045) are left out of
+//! [`Engine::backup`] and exported alone by [`Engine::backup_separate`]; a
+//! restore adds one with [`Restored::add_separate`].
 
 use std::path::Path;
 
-pub use interlaken_storage::{BackupChunks, Restored, Restoring};
+pub use interlaken_storage::{AddingSeparate, BackupChunks, Restored, Restoring};
 
 use crate::{Engine, EngineError, EngineOptions};
 
 impl Engine {
     /// Capture the data as of the last commit for a backup, exported in
-    /// chunks of about `chunk_bytes` at low priority.
+    /// chunks of about `chunk_bytes` at low priority, leaving out
+    /// separately backed-up tables' rows.
     ///
     /// # Errors
     ///
     /// Returns a storage error.
     pub async fn backup(&self, chunk_bytes: usize) -> Result<BackupChunks, EngineError> {
         Ok(self.storage().backup(chunk_bytes).await?)
+    }
+
+    /// Capture separately backed-up tables' data, and only theirs, as of
+    /// the last commit, for a backup kept apart (ADR-0045 §4).
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error.
+    pub async fn backup_separate(&self, chunk_bytes: usize) -> Result<BackupChunks, EngineError> {
+        Ok(self.storage().backup_separate(chunk_bytes).await?)
     }
 
     /// Create a database in `path`, which must be missing or empty, to

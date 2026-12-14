@@ -19,6 +19,7 @@
 //! - **Entries carry their commit groups** as the storage layer encodes
 //!   them, opaque to the embedder: `interlaken_storage::Restored::replay`
 //!   applies them to a restored database up to a commit timestamp.
+//!   Writes to separately backed-up tables are taken out (ADR-0045 §4).
 
 use interlaken_storage::{Error, Result};
 
@@ -124,8 +125,12 @@ impl<T: Transport> ReplicaNode<T> {
             let end = (next + 256).min(status.applied + 1);
             for (index, encoded) in self.replica().log_range(next, end).await? {
                 let entry: Entry = decode(&encoded).map_err(|e| corrupt(&e))?;
+                // Separately backed-up tables' writes stay out of the
+                // archive (ADR-0045 §4).
                 let batch = match entry.payload {
-                    openraft::EntryPayload::Normal(batch) => Some(batch.0),
+                    openraft::EntryPayload::Normal(batch) => {
+                        Some(interlaken_storage::strip_separate_writes(&batch.0)?)
+                    }
                     _ => None,
                 };
                 bytes += batch.as_ref().map_or(0, Vec::len);

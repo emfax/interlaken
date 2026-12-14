@@ -950,6 +950,55 @@ impl Engine {
         }
     }
 
+    /// Begin adding a separate backup to this database, a restored one not
+    /// yet opened (ADR-0045 §5). Its separate tables must still be empty.
+    pub(crate) fn begin_adding_separate(&self) -> Result<Decoder> {
+        if self.spaces().separate.iter().next().is_some() {
+            return Err(Error::CorruptMeta(
+                "a separate backup is added only to a database whose separate tables are empty",
+            ));
+        }
+        Ok(Decoder::new())
+    }
+
+    /// Decode the next chunk of a separate backup, checking it holds only
+    /// separate tables' keys, and write its versions into `separate` at
+    /// their original commit timestamps, unsynced.
+    pub(crate) fn add_separate_chunk(&self, decoder: &mut Decoder, chunk: &[u8]) -> Result<()> {
+        let separate = self.spaces().separate;
+        let mut batch = self.db.batch();
+        decoder.feed(chunk, &mut |event| match event {
+            Event::Meta(..) => Err(Error::CorruptMeta("a separate backup holds no meta entries")),
+            Event::Entry(key, _, _) if !super::spaces::is_separate(key) => {
+                Err(Error::CorruptMeta("a separate backup holds only separate tables' keys"))
+            }
+            Event::Entry(key, ts, value) => {
+                batch.insert(&separate, versioned_key(key, ts), encode_stored(Some(value)));
+                Ok(())
+            }
+        })?;
+        batch.commit()?;
+        self.throttle_writes();
+        Ok(())
+    }
+
+    /// Finish adding a separate backup: check it ended properly, and move
+    /// the last commit, the GC watermark and the change log's floor to the
+    /// later of the two backups' last commits, so new commits follow both.
+    /// Returns that commit.
+    pub(crate) fn finish_adding_separate(&self, decoder: Decoder) -> Result<Timestamp> {
+        let separate_last = decoder.finish()?;
+        let last = self.last_commit_ts()?.max(separate_last);
+        let watermark = self.gc_watermark()?.max(last);
+        self.persist()?;
+        let mut batch = self.db.batch().durability(Some(PersistMode::SyncAll));
+        batch.insert(&self.meta, LAST_COMMIT_TS_KEY, encode_timestamp(last));
+        batch.insert(&self.meta, GC_WATERMARK_KEY, encode_timestamp(watermark));
+        self.batch_reset_changes(&mut batch, last)?;
+        batch.commit()?;
+        Ok(last)
+    }
+
     /// Return the last commit timestamp `view` sees: the timestamp a
     /// snapshot exported from it is consistent at.
     pub(crate) fn view_last_commit(&self, view: &fjall::Snapshot) -> Result<Timestamp> {

@@ -326,4 +326,47 @@ mod tests {
         assert_eq!(keys_in(&above, b"{"), std::slice::from_ref(&above), "beyond it");
         assert_eq!(keys_in(&below, &s1), std::slice::from_ref(&below), "before it");
     }
+
+    /// An install that stops partway leaves both keyspaces of the current
+    /// generation as they were, and the next open removes both staged ones.
+    #[test]
+    fn interrupted_installs_keep_both_keyspaces() {
+        use crate::Timestamp;
+        use crate::engine::Engine;
+
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = Engine::open(source_dir.path()).unwrap();
+        for (ts, id) in [(1, 7), (2, SEPARATE_TABLE_BASE + 7)] {
+            let ts = Timestamp::from_raw(ts);
+            let key = table(id);
+            source.commit_group(ts, [(ts, key.as_slice(), Some(&b"new"[..]))], &[], crate::Durability::Buffered).unwrap();
+        }
+        let (view, spaces) = source.view();
+        let snapshot = source.export(&view, &spaces, &[]).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let engine = Engine::open(dir.path()).unwrap();
+            for (ts, id) in [(1, 8), (2, SEPARATE_TABLE_BASE + 8)] {
+                let ts = Timestamp::from_raw(ts);
+                let key = table(id);
+                engine.commit_group(ts, [(ts, key.as_slice(), Some(&b"old"[..]))], &[], crate::Durability::Buffered).unwrap();
+            }
+            engine.persist().unwrap();
+            let mut staging = engine.begin_staging().unwrap();
+            engine.stage_chunk(&mut staging, &snapshot[..snapshot.len() - 4]).unwrap();
+            engine.persist().unwrap();
+        }
+        let engine = Engine::open(dir.path()).unwrap();
+        let spaces = engine.spaces();
+        assert_eq!((spaces.data.iter().count(), spaces.separate.iter().count()), (1, 1));
+        assert!(is_separate(&spaces.separate.iter().next().unwrap().key().unwrap()));
+        // A new database is generation 0, so the install staged generation 1.
+        for name in ["data.1", "separate.1"] {
+            assert!(!engine.database().keyspace_exists(name), "{name} was removed");
+        }
+        engine.import(&snapshot).unwrap();
+        let spaces = engine.spaces();
+        assert_eq!((spaces.data.iter().count(), spaces.separate.iter().count()), (1, 1));
+    }
 }

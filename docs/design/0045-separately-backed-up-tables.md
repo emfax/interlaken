@@ -1,12 +1,12 @@
 ---
 id: 0045
 title: Separately Backed-Up Tables
-status: accepted  # proposal | accepted | implemented | superseded
+status: implemented  # proposal | accepted | implemented | superseded
 tags: [storage, backups, replication, privacy]
 feature-flag:
 created: 2026-12-13
 accepted: 2026-12-14
-implemented:
+implemented: 2026-12-14
 spec-sections: []
 superseded-by:
 ---
@@ -15,7 +15,11 @@ superseded-by:
 
 ## Status
 
-Accepted (2026-12-14). Phase 1 is built. §2's routing and §3's snapshot format were revised while building it: routing by table ID range in place of a catalog set, and snapshots that route each key on install in place of keyspace markers. Asked for by Terbo ADR-0036 (protected personal data), whose per-subject keys must be replicated with the rest of the database but kept out of its long-lived backups.
+Implemented (2026-12-14). Revised while building it:
+- **§2's routing** is by table ID range in place of a catalog set.
+- **§3's snapshots** route each key on install in place of keyspace markers.
+- **§4's manifest flag** is `BackupChunks::has_separate`.
+- **§5's `add_separate`** is on `Restored` alone. Asked for by Terbo ADR-0036 (protected personal data), whose per-subject keys must be replicated with the rest of the database but kept out of its long-lived backups.
 
 ## Summary
 
@@ -74,7 +78,7 @@ Deleting a row from a separately backed-up table removes it from every backup on
 
 ### 4. Backups
 
-- **`Engine::backup`** exports `data` only. Its manifest records that the database has separate tables, so a restore knows a separate backup may be added.
+- **`Engine::backup`** exports `data` only. `BackupChunks::has_separate` says whether the database held separate tables' data at the backup's commit, so the embedder knows a restore from it may add a separate backup. Storage keeps no manifest; the flag is the embedder's to record with the backup.
 - **`Engine::backup_separate`** exports `separate` only, in the same chunked, low-priority, non-blocking way, from its own consistent view, with its last commit timestamp.
 - **Archived entries are stripped.** `archive_entries` returns each commit group re-encoded without its writes to separate tables. A group that wrote only to separate tables becomes an empty batch, so indexes stay contiguous. The embedder never receives a separate table's writes through the archive.
 - **The schedule and retention are the embedder's.** Interlaken exports, the embedder stores. Separate data typically gets frequent snapshots kept for a short time, and no log archive.
@@ -82,7 +86,7 @@ Deleting a row from a separately backed-up table removes it from every backup on
 ### 5. Restore
 
 - **A main restore** (`begin_restore`, then optionally `Restored::replay` to a commit timestamp) gives a database whose separate tables exist but are empty.
-- **`Restoring::add_separate`** (or `Restored::add_separate` after a replay) installs a separate backup into it, before it is first opened. It may be from any moment:
+- **`Restored::add_separate`** (after `Restoring::finish_into`, and after any replay) installs a separate backup into it, before it is first opened; `AddingSeparate::finish` closes the database, so no replay follows it. It may be from any moment:
   - **The embedder chooses the moment.** For data that is only added and deleted, like keys, the first separate backup taken at or after the main restore's point holds every row that existed then, minus those deleted since, which should stay deleted.
   - **Consistency across the two isn't promised.** Rows in separate tables are as of their own backup's commit, not the main restore's. Foreign keys can't cross (§1), so nothing in the engine depends on it.
   - **Timestamps:** the restored database's clock starts after the later of the two last commits, so new commits are ordered after both.
@@ -114,11 +118,29 @@ Deleting a row from a separately backed-up table removes it from every backup on
   - Tests:
     - `engine::spaces` unit tests: placement, merged reads in both directions, GC across both, and exports and installs of both or one keyspace.
     - `engine/tests/separate_tables.rs`: schema round trip, atomic transactions across both, the refusals, the change log, and conflicts.
-- [ ] **Phase 2: Backups and restore**
+- [x] **Phase 2: Backups and restore**
   - `Engine::backup` exporting `data` only, with the manifest flag; `Engine::backup_separate`.
   - Stripped archive entries.
   - `add_separate` on restores, and the clock after both timestamps.
   - The tests in §6.
+
+  *As built (2026-12-14):*
+  - `FjallStorage::backup` exports `Sections::Main` and `backup_separate` exports `Sections::Separate`, each from its own consistent view, in the replica snapshot format with no `meta` entries.
+  - `BackupChunks::has_separate` stands in for the manifest flag (§4, revised). `Engine::backup_separate` wraps the storage call.
+  - `interlaken_storage::strip_separate_writes` re-encodes a commit group without separate writes. A transaction that wrote only separate tables keeps its place with no writes, so replay finds no gap. `ReplicaNode::archive_entries` applies it to every entry it returns.
+  - `Restored::add_separate` returns `AddingSeparate`, which has `push` and `finish`.
+    - It writes the chunks into the restored generation's `separate` keyspace at their own commit timestamps.
+    - It refuses `XX000` (`CorruptMeta`) when separate tables already hold data, when a chunk carries `meta` entries, and when a key isn't a separate table's. A main backup offered as a separate one is refused for that last reason.
+    - `finish` sets the last commit, the GC watermark and the change log's floor to the later of the two backups' last commits, syncs, and closes.
+  - Tests:
+    - `engine/tests/separate_tables.rs`:
+      - each backup holds only its own tables' rows;
+      - a main restore alone has empty separate tables;
+      - adding a later separate backup reads both, and commits follow both;
+      - a main backup added as a separate one is refused;
+      - both backups are consistent prefixes under concurrent writes.
+    - `engine/tests/backups.rs` (`cluster`): archived entries hold no separate write, and replay onto a main backup reaches the last commit with no separate rows.
+    - Storage unit tests: stripping, and an interrupted install keeping both keyspaces.
 
 ## Consequences
 

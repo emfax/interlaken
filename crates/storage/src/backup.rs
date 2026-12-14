@@ -18,12 +18,25 @@
 //! - **[`Restoring::finish_into`]** keeps the restored database open to
 //!   [`Restored::replay`] archived log entries onto it, up to a commit
 //!   timestamp, for point-in-time recovery, before it is closed.
+//!
+//! Separately backed-up tables (ADR-0045) are backed up apart:
+//!
+//! - **[`FjallStorage::backup`]** leaves them out, and
+//!   [`strip_separate_writes`] takes their writes out of archived log
+//!   entries, so main backups never hold their rows.
+//! - **[`FjallStorage::backup_separate`]** exports them alone, for a chain
+//!   the embedder keeps with retention of its own.
+//! - **[`Restored::add_separate`]** adds a separate backup, from any moment,
+//!   to a restored database before it is opened. Without one, its separate
+//!   tables are empty.
 
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::commit::LogEntry;
+use crate::commit::{LogEntry, LogWrite};
 use crate::engine::spaces::Sections;
+use crate::engine::snapshot::Decoder;
+use crate::engine::spaces::is_separate;
 use crate::engine::{Engine, ExportCursor, Staging};
 use crate::pool::StoragePool;
 use crate::{Error, FjallStorage, Result, StorageOptions, Timestamp};
@@ -36,6 +49,10 @@ pub struct BackupChunks {
     view: fjall::Snapshot,
     /// The data generation the view is of.
     data: crate::engine::spaces::Spaces,
+    /// The keyspaces exported: `data` or `separate` (ADR-0045).
+    sections: Sections,
+    /// Whether the view holds separate tables' data.
+    separate: bool,
     /// Roughly how many bytes each chunk holds.
     budget: usize,
     /// Where the next chunk resumes, or `None` once the last was returned.
@@ -62,6 +79,14 @@ impl BackupChunks {
         self.last
     }
 
+    /// Return whether the database held separately backed-up tables' data
+    /// at the backup's commit (ADR-0045): a main backup then leaves it out,
+    /// and a restore from it may add a separate backup.
+    #[must_use]
+    pub fn has_separate(&self) -> bool {
+        self.separate
+    }
+
     /// Export and return the next chunk, or `None` after the last.
     ///
     /// # Errors
@@ -72,10 +97,11 @@ impl BackupChunks {
             return Ok(None);
         };
         let (view, data, budget) = (self.view.clone(), self.data.clone(), self.budget);
+        let sections = self.sections;
         let (chunk, rest) = self
             .pool
             .run_low(move |engine: &Engine| {
-                engine.export_chunk(&view, &data, Sections::All, &[], cursor, budget)
+                engine.export_chunk(&view, &data, sections, &[], cursor, budget)
             })
             .await??;
         self.cursor = rest;
@@ -238,6 +264,110 @@ impl Restored {
         self.storage.shared.pool.run(Engine::persist).await??;
         Ok(self.last)
     }
+
+    /// Begin adding a separate backup ([`FjallStorage::backup_separate`]),
+    /// from any moment, after any replay (ADR-0045 §5): push its chunks in
+    /// order, then [`AddingSeparate::finish`]. Rows in separate tables are
+    /// then as of that backup's commit, and new commits follow both
+    /// backups' last commits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CorruptMeta`] if separate tables already hold data,
+    /// or a storage error.
+    pub async fn add_separate(self) -> Result<AddingSeparate> {
+        let decoder = self
+            .storage
+            .shared
+            .pool
+            .run(Engine::begin_adding_separate)
+            .await??;
+        Ok(AddingSeparate {
+            storage: self.storage,
+            decoder: Some(decoder),
+        })
+    }
+}
+
+/// A separate backup being added to a restored database
+/// ([`Restored::add_separate`]).
+pub struct AddingSeparate {
+    /// The database.
+    storage: FjallStorage,
+    /// The backup's decoder; taken while a chunk is written.
+    decoder: Option<Decoder>,
+}
+
+impl std::fmt::Debug for AddingSeparate {
+    /// Render it opaquely.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddingSeparate").finish_non_exhaustive()
+    }
+}
+
+impl AddingSeparate {
+    /// Decode, check and write the next chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CorruptMeta`] for a malformed separate backup, or
+    /// one holding a main table's key, or a storage error; the restore can
+    /// then only be abandoned.
+    pub async fn push(&mut self, chunk: Vec<u8>) -> Result<()> {
+        let mut decoder = self
+            .decoder
+            .take()
+            .ok_or(Error::CorruptMeta("an earlier separate backup chunk failed"))?;
+        let decoder = self
+            .storage
+            .shared
+            .pool
+            .run(move |engine: &Engine| {
+                engine.add_separate_chunk(&mut decoder, &chunk)?;
+                Ok::<_, Error>(decoder)
+            })
+            .await??;
+        self.decoder = Some(decoder);
+        Ok(())
+    }
+
+    /// Check the backup ended properly, sync and close the database.
+    /// Returns its last commit: the later of the two backups'.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CorruptMeta`] if it ended early, or a storage error.
+    pub async fn finish(mut self) -> Result<Timestamp> {
+        let decoder = self
+            .decoder
+            .take()
+            .ok_or(Error::CorruptMeta("an earlier separate backup chunk failed"))?;
+        self.storage
+            .shared
+            .pool
+            .run(move |engine: &Engine| engine.finish_adding_separate(decoder))
+            .await?
+    }
+}
+
+/// Return an archived commit group (`interlaken_replication::archive`)
+/// without its writes to separately backed-up tables (ADR-0045 §4). Its
+/// transactions keep their places, emptied if they wrote only to such
+/// tables, so commit timestamps stay contiguous for
+/// [`Restored::replay`].
+///
+/// # Errors
+///
+/// Returns [`Error::CorruptMeta`] for a malformed group.
+pub fn strip_separate_writes(batch: &[u8]) -> Result<Vec<u8>> {
+    let mut entry = LogEntry::decode(batch)?;
+    if !entry.txns.iter().flatten().any(|w: &LogWrite| is_separate(&w.key)) {
+        return Ok(batch.to_vec());
+    }
+    for txn in &mut entry.txns {
+        txn.retain(|w| !is_separate(&w.key));
+    }
+    Ok(entry.encode().to_vec())
 }
 
 impl FjallStorage {
@@ -268,18 +398,39 @@ impl FjallStorage {
     /// # Ok::<_, Box<dyn std::error::Error>>(())
     /// ```
     pub async fn backup(&self, chunk_bytes: usize) -> Result<BackupChunks> {
+        self.backup_of(Sections::Main, chunk_bytes).await
+    }
+
+    /// Capture separately backed-up tables' data, and only theirs, as of
+    /// the last commit, exported like [`FjallStorage::backup`]'s (ADR-0045
+    /// §4). It restores only into a restored main backup
+    /// ([`Restored::add_separate`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error.
+    pub async fn backup_separate(&self, chunk_bytes: usize) -> Result<BackupChunks> {
+        self.backup_of(Sections::Separate, chunk_bytes).await
+    }
+
+    /// Capture a consistent view for a backup of `sections`.
+    async fn backup_of(&self, sections: Sections, chunk_bytes: usize) -> Result<BackupChunks> {
         let pool = Arc::clone(&self.shared.pool);
-        let (view, data, last) = pool
+        let (view, data, last, separate) = pool
             .run(|engine: &Engine| {
+                use fjall::Readable as _;
                 let (view, data) = engine.view();
                 let last = engine.view_last_commit(&view)?;
-                Ok::<_, Error>((view, data, last))
+                let separate = view.first_key_value(&data.separate).is_some();
+                Ok::<_, Error>((view, data, last, separate))
             })
             .await??;
         Ok(BackupChunks {
             pool,
             view,
             data,
+            sections,
+            separate,
             budget: chunk_bytes.max(1),
             cursor: Some(ExportCursor::default()),
             last,
@@ -311,5 +462,54 @@ impl FjallStorage {
             storage,
             staging: Some(staging),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::commit::Prior;
+    use crate::encoding::{Datum, KeyBuilder, SortOrder};
+
+    /// Return a write of `value` to a row of table `table`.
+    fn write(table: i32, value: &'static [u8]) -> LogWrite {
+        let mut key = KeyBuilder::new();
+        key.push(&Datum::Int4(table), SortOrder::ASC);
+        key.push(&Datum::Int8(1), SortOrder::ASC);
+        LogWrite {
+            key: Bytes::from(key.finish().unwrap()),
+            value: Some(Bytes::from_static(value)),
+            prior: Prior::Unknown,
+        }
+    }
+
+    /// Stripping drops separate writes and keeps every transaction in its
+    /// place, and leaves a group without any unchanged.
+    #[test]
+    fn stripping_keeps_transactions_in_place() {
+        let separate = crate::engine::spaces::SEPARATE_TABLE_BASE + 3;
+        let entry = LogEntry {
+            index: 7,
+            first_ts: Timestamp::from_raw(40),
+            txns: vec![
+                vec![write(5, b"main"), write(separate, b"key")],
+                vec![write(separate, b"key")],
+                vec![write(6, b"main")],
+            ],
+        };
+        let stripped = LogEntry::decode(&strip_separate_writes(&entry.encode()).unwrap()).unwrap();
+        assert_eq!((stripped.index, stripped.first_ts, stripped.last_ts()), (7, entry.first_ts, entry.last_ts()));
+        let values: Vec<Vec<&[u8]>> = stripped
+            .txns
+            .iter()
+            .map(|t| t.iter().map(|w| w.value.as_deref().unwrap()).collect())
+            .collect();
+        assert_eq!(values, [vec![&b"main"[..]], vec![], vec![&b"main"[..]]]);
+
+        let main = LogEntry { index: 8, first_ts: Timestamp::from_raw(43), txns: vec![vec![write(5, b"main")]] };
+        let encoded = main.encode();
+        assert_eq!(strip_separate_writes(&encoded).unwrap(), encoded.to_vec());
     }
 }
