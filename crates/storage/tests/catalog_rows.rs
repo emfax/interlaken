@@ -34,6 +34,7 @@ fn users_spec() -> TableSpec {
             ColumnDef::new("note", ColumnType::Text),
         ],
         primary_key: vec!["id".into()],
+        backup: Default::default(),
     }
 }
 
@@ -625,6 +626,7 @@ async fn array_columns() {
             ColumnDef::new("tags", tags),
         ],
         primary_key: vec![key.into()],
+        backup: Default::default(),
     };
     let text = |s: &str| Datum::Text(s.into());
     {
@@ -694,6 +696,7 @@ async fn temporal_uuid_and_jsonb_columns() {
             ColumnDef::new("body", ColumnType::Jsonb),
         ],
         primary_key: vec![key.into()],
+        backup: Default::default(),
     };
     let row = |n: u8, day: i32| {
         vec![

@@ -226,6 +226,7 @@ fn executor_agrees_with_interpreter() {
                 ColumnDef::new("e", ColumnType::Int2),
             ],
             primary_key: vec!["id".into()],
+            backup: Default::default(),
         };
         catalog::create_table(&txn, spec).await.unwrap();
         txn.commit().await.unwrap();

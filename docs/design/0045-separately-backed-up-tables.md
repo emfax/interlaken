@@ -1,11 +1,11 @@
 ---
 id: 0045
 title: Separately Backed-Up Tables
-status: proposal  # proposal | accepted | implemented | superseded
+status: accepted  # proposal | accepted | implemented | superseded
 tags: [storage, backups, replication, privacy]
 feature-flag:
 created: 2026-12-13
-accepted:
+accepted: 2026-12-14
 implemented:
 spec-sections: []
 superseded-by:
@@ -15,7 +15,7 @@ superseded-by:
 
 ## Status
 
-Proposal. Asked for by Terbo ADR-0036 (protected personal data), whose per-subject keys must be replicated with the rest of the database but kept out of its long-lived backups.
+Accepted (2026-12-14). Phase 1 is built. §2's routing and §3's snapshot format were revised while building it: routing by table ID range in place of a catalog set, and snapshots that route each key on install in place of keyspace markers. Asked for by Terbo ADR-0036 (protected personal data), whose per-subject keys must be replicated with the rest of the database but kept out of its long-lived backups.
 
 ## Summary
 
@@ -60,8 +60,8 @@ Deleting a row from a separately backed-up table removes it from every backup on
 
 ### 2. Storage
 
-- **A second versioned keyspace,** `separate`, with the same key encoding, versions, garbage collection and data generations as `data` (ADR-0038 §4). It is created when the first separate table is.
-- **Routing is by table.** The storage layer keeps the set of separate table IDs from the catalog. A write, read or scan of one of them goes to `separate`, and everything else to `data`.
+- **A second versioned keyspace,** `separate`, with the same key encoding, versions, garbage collection and data generations as `data` (ADR-0038 §4). Each generation opens both, so an empty `separate` costs nothing but its name.
+- **Routing is by table ID.** A separate table's ID is allocated from its own range, at or above 2^30 (the counter is shared, so IDs never repeat, and main IDs stop below it). Every key starts with its table's ID, so the key alone says which keyspace it belongs to: a write, read or scan of a separate table goes to `separate`, and everything else, the catalog included, to `data`. Replicas applying the log and installing snapshots route the same way, with no catalog to consult. Range reads merge the two keyspaces in key order, and skip one the range can't reach.
 - **Transactions span both.** A commit group's writes go into one fjall write batch across both keyspaces, so a transaction touching both commits atomically. Validation, timestamps and conflicts are as they are today.
 - **The change log** (ADR-0040) records no writes to separate tables, since change feeds copy rows to where retention can't follow. A feed asking for a separate table is refused (`0A000`).
 - **The Raft log and commit log** still hold separate tables' writes until purged, on the replicas' own disks. Live disks are the embedder's to protect, as now; this ADR is about copies made for backup.
@@ -69,7 +69,7 @@ Deleting a row from a separately backed-up table removes it from every backup on
 ### 3. Replication
 
 - **One Raft log,** unchanged. Separate tables replicate exactly as other tables do.
-- **Replica snapshots carry both keyspaces** (ADR-0038). The snapshot format gains a keyspace marker before each section, `data` then `separate`. A replica installs both into new generations and switches to them with the one synced `meta` pointer write. A replica that joins, or falls behind, is complete.
+- **Replica snapshots carry both keyspaces** (ADR-0038). The format is unchanged: a snapshot is one stream of versions in key order across both, and the installing replica routes each by its key. It installs both into new generations and switches to them with the one synced `meta` pointer write. A replica that joins, or falls behind, is complete.
 - **A replica snapshot isn't a backup.** It is sent replica to replica and never handed to the embedder.
 
 ### 4. Backups
@@ -99,11 +99,21 @@ Deleting a row from a separately backed-up table removes it from every backup on
 
 ## Implementation Phases
 
-- [ ] **Phase 1: Separate tables and replication**
+- [x] **Phase 1: Separate tables and replication**
   - `TableSpec::backup`, `:backup separate`, and the refusals (`alter`, cross-scope foreign keys, change feeds).
   - The `separate` keyspace with generations, routing by table, cross-keyspace commit batches, garbage collection.
   - The change log skipping separate tables.
   - Replica snapshots with both keyspaces, and the two-keyspace install.
+
+  *As built (2026-12-14):*
+  - `TableBackup` in storage's catalog and the IR's DDL specs; `TableSpec::backup` defaults to `Main`; `TableDef::backup()` and `catalog::table_backup(id)` read it off the ID. `create-table` takes `:backup separate`, and the printed schema carries it, so dumps recreate it.
+  - Routing by ID range (§2, revised): `SEPARATE_TABLE_BASE = 1 << 30`. An `int4` key's second byte is then `0xC0` or more, so `engine::spaces::is_separate` needs only the key's first two bytes. `Spaces::for_key` routes commit groups, log replay, snapshot installs and version removal. `Spaces::range` merges both keyspaces for MVCC scans, GC and exports. `read_many` reads each key from its own keyspace.
+  - Each data generation is `data[.N]` with `separate[.N]`, opened together, staged together on install and cleaned up together.
+  - `alter` has no form that changes a table's backup setting, so nothing could change it. Foreign keys across the two are refused (`42P16`). Change feeds and subscriptions naming a separate table are refused (`0A000`), and the change log leaves its writes out of every entry.
+  - Snapshot exports take the keyspaces to cover (`Sections`). Replica snapshots cover both. Phase 2's backups will cover one each.
+  - Tests:
+    - `engine::spaces` unit tests: placement, merged reads in both directions, GC across both, and exports and installs of both or one keyspace.
+    - `engine/tests/separate_tables.rs`: schema round trip, atomic transactions across both, the refusals, the change log, and conflicts.
 - [ ] **Phase 2: Backups and restore**
   - `Engine::backup` exporting `data` only, with the manifest flag; `Engine::backup_separate`.
   - Stripped archive entries.

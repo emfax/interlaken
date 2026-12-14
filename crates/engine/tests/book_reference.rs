@@ -747,6 +747,7 @@ async fn example_database(dir: &std::path::Path) -> (Engine, Session) {
                     .map(|(c, t)| ColumnSpec::new(*c, parse_type(t).unwrap()))
                     .collect(),
                 primary_key: key.iter().map(|k| (*k).into()).collect(),
+                backup: Default::default(),
             })
             .await
             .unwrap();

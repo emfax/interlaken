@@ -135,6 +135,10 @@ pub async fn create_table(txn: &Txn, spec: &TableSpec) -> Result<(), EngineError
             name: spec.name.clone(),
             columns,
             primary_key: spec.primary_key.clone(),
+            backup: match spec.backup {
+                interlaken_ir::ddl::TableBackup::Main => catalog::TableBackup::Main,
+                interlaken_ir::ddl::TableBackup::Separate => catalog::TableBackup::Separate,
+            },
         },
     )
     .await?;
@@ -372,6 +376,7 @@ pub async fn declare_principal_type(txn: &Txn, name: &str) -> Result<(), EngineE
                             .not_null(),
                     ],
                     primary_key: vec!["name".into()],
+                    backup: Default::default(),
                 },
             )
             .await?
@@ -681,6 +686,17 @@ fn referenced_key(table: &TableDef, columns: &[usize]) -> Result<Option<String>,
 pub async fn create_foreign_key(txn: &Txn, spec: &ForeignKeySpec) -> Result<(), EngineError> {
     let table = user_table(txn, &spec.table).await?;
     let referenced = user_table(txn, &spec.references).await?;
+    // The two kinds restore from different moments (ADR-0045 §1, §5), so a
+    // reference across them could dangle with nothing to check it.
+    if table.backup() != referenced.backup() {
+        return Err(invalid(format!(
+            "foreign key {} would cross from a {} table to a {} one; separately backed-up tables \
+             reference only each other",
+            spec.name,
+            backup_name(table.backup()),
+            backup_name(referenced.backup()),
+        )));
+    }
     if spec.columns.is_empty() || spec.columns.len() != spec.referenced_columns.len() {
         return Err(invalid(format!(
             "foreign key {} needs as many referenced columns as referencing columns, and at \
@@ -893,4 +909,12 @@ pub async fn set_function_leakproof(
     }
     bump_schema_version(txn).await?;
     Ok(())
+}
+
+/// Return how a table's backup setting reads in messages.
+fn backup_name(backup: catalog::TableBackup) -> &'static str {
+    match backup {
+        catalog::TableBackup::Main => "main",
+        catalog::TableBackup::Separate => "separately backed-up",
+    }
 }

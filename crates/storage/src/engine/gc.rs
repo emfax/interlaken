@@ -25,7 +25,8 @@ pub(crate) struct GcChunk {
     pub(crate) examined: u64,
     /// Versions removed.
     pub(crate) removed: u64,
-    /// The first versioned key of the next chunk, or `None` at the end of `data`.
+    /// The first versioned key of the next chunk, or `None` at the end of
+    /// the versioned keyspaces.
     pub(crate) resume: Option<Vec<u8>>,
 }
 
@@ -44,8 +45,9 @@ pub(crate) fn collect_chunk(
     let mut removals = Vec::new();
     let mut current: Option<Vec<u8>> = None;
     let mut shadowed = false;
-    for guard in engine.data().range::<Vec<u8>, _>((lower, Bound::Unbounded)) {
-        let (versioned, record) = guard.into_inner()?;
+    // Both versioned keyspaces, `data` then `separate` (ADR-0045).
+    for pair in engine.spaces().range((lower, Bound::Unbounded)) {
+        let (versioned, record) = pair?;
         let (tuple, ts) = split_versioned_key(&versioned)?;
         if current.as_deref() != Some(tuple) {
             if current.is_some() && chunk.examined >= max_versions as u64 {

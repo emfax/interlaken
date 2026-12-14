@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use super::defs::{ColumnDef, IndexColumn, IndexId, IndexSpec, TableDef, TableId, TableSpec};
+use super::defs::{ColumnDef, IndexColumn, IndexId, IndexSpec, TableBackup, TableDef, TableId, TableSpec};
 use super::lookup::{lookup_unique, table, table_by_id};
 use super::system::{OBJECT_ID_COUNTER, encode_index_columns, encode_primary_key, int4, system};
 use crate::encoding::{Datum, decode_row};
@@ -74,7 +74,15 @@ pub async fn create_table(txn: &Txn, spec: TableSpec) -> Result<TableDef> {
         return Err(CatalogError::TableExists(spec.name).into());
     }
 
-    let id = next_id(txn).await?;
+    // A separate table's ID is in its own range, which every key carries
+    // (ADR-0045); the counter stays one, so IDs never repeat.
+    let id = match spec.backup {
+        TableBackup::Main => next_id(txn).await?,
+        TableBackup::Separate => next_id(txn)
+            .await?
+            .checked_add(crate::engine::spaces::SEPARATE_TABLE_BASE)
+            .ok_or_else(|| invalid("object ID space exhausted".to_owned()))?,
+    };
     let sys = system();
     rows::insert(
         txn,
@@ -356,7 +364,12 @@ async fn next_id(txn: &Txn) -> Result<i32> {
         None => None,
     };
     let next = current.map_or(i64::from(TableId::FIRST_USER), |v| v + 1);
-    let id = i32::try_from(next).map_err(|_| invalid("object ID space exhausted".to_owned()))?;
+    // IDs from 2^30 up name separate tables (ADR-0045), so the counter
+    // stops below them.
+    let id = i32::try_from(next)
+        .ok()
+        .filter(|&id| id < crate::engine::spaces::SEPARATE_TABLE_BASE)
+        .ok_or_else(|| invalid("object ID space exhausted".to_owned()))?;
     let row = vec![name.clone(), Datum::Int8(next)];
     if current.is_some() {
         rows::update(txn, counters, &[name], row).await?;

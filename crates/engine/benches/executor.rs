@@ -71,6 +71,7 @@ fn table(name: &str, columns: &[(&str, &str)]) -> TableSpec {
             .map(|(n, t)| ColumnSpec::new(*n, ty(t)))
             .collect(),
         primary_key: vec!["id".into()],
+        backup: Default::default(),
     }
 }
 

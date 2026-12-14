@@ -85,6 +85,7 @@ fn file_schema(settings: &Settings) -> (Vec<DdlStatement>, Vec<DdlStatement>) {
                 .map(|(n, t)| ColumnSpec::new(*n, ty(t)))
                 .collect(),
             primary_key: vec!["id".into()],
+            backup: Default::default(),
         }),
         DdlStatement::CreateIndex(IndexSpec {
             name: "fs_nodes_by_name".into(),
@@ -101,6 +102,7 @@ fn file_schema(settings: &Settings) -> (Vec<DdlStatement>, Vec<DdlStatement>) {
                 ColumnSpec::new("paths", ty("int8")),
             ],
             primary_key: vec!["descendant".into(), "ancestor".into()],
+            backup: Default::default(),
         }),
         DdlStatement::CreateForeignKey(ForeignKeySpec::new(
             "fs_nodes_parent",

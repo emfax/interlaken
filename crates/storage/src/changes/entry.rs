@@ -147,7 +147,7 @@ fn now_micros() -> u64 {
 }
 
 /// Build the change entries of committed writes `(ts, key, value, prior)`,
-/// in commit order: one per transaction that wrote a row. Writes to one
+/// in commit order: one per transaction that wrote a row of a main table. Writes to one
 /// transaction are contiguous and share its timestamp.
 pub(crate) fn entries_from<'a>(
     writes: impl IntoIterator<Item = (Timestamp, &'a Bytes, Option<&'a Bytes>, Prior)>,
@@ -155,7 +155,9 @@ pub(crate) fn entries_from<'a>(
     let micros = now_micros();
     let mut out: Vec<ChangeEntry> = Vec::new();
     for (ts, key, value, prior) in writes {
-        if row_table(key).is_none() {
+        // Separately backed-up tables stay out: feeds copy rows to where
+        // their retention can't follow (ADR-0045 §2).
+        if row_table(key).is_none() || crate::engine::spaces::is_separate(key) {
             continue;
         }
         let write = ChangeWrite {

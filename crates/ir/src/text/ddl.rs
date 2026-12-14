@@ -1,7 +1,7 @@
 //! DDL statements in the text format (ADR-0043).
 //!
 //! ```text
-//! (create-table NAME (column NAME TYPE)... [(primary-key NAME...)])
+//! (create-table NAME (column NAME TYPE)... [(primary-key NAME...)] [:backup separate])
 //! (drop-table NAME)
 //! (add-column TABLE NAME TYPE)
 //! (create-index NAME :table TABLE KEY... [:unique B] [:nones-distinct B])
@@ -34,7 +34,7 @@ use super::sexp::{Sexp, SexpKind};
 use super::write;
 use crate::ddl::{
     AttributeSpec, ColumnSpec, DdlStatement, EntitySpec, ForeignKeySpec, IndexKey, IndexSpec,
-    MembershipSpec, ReferentialAction, Statement, TableSpec,
+    MembershipSpec, ReferentialAction, Statement, TableBackup, TableSpec,
 };
 use crate::security::{EntityKey, EntityUid};
 
@@ -137,6 +137,14 @@ fn create_table(mut form: Form<'_>) -> Result<TableSpec> {
         name,
         columns: Vec::new(),
         primary_key: Vec::new(),
+        backup: match form.keyword("backup") {
+            None => TableBackup::Main,
+            Some(value) => match value.as_word() {
+                Some("separate") => TableBackup::Separate,
+                Some("main") => TableBackup::Main,
+                _ => return Err(ParseError::at(value.pos, "expected separate or main")),
+            },
+        },
     };
     for item in form.rest() {
         let mut part = Form::open(item)?;
@@ -438,6 +446,9 @@ pub(crate) fn ddl_sexp(statement: &DdlStatement) -> Sexp {
             if !spec.primary_key.is_empty() {
                 let key: Vec<&str> = spec.primary_key.iter().map(String::as_str).collect();
                 items.push(column_list(Some("primary-key"), &key));
+            }
+            if spec.backup == TableBackup::Separate {
+                items.extend([Sexp::keyword("backup"), Sexp::raw("separate")]);
             }
             items
         }

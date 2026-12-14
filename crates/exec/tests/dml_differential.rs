@@ -323,6 +323,7 @@ fn agree_counting(catalog_text: &str, setup: &[&str]) -> (u32, u32) {
                     name: name.into(),
                     columns,
                     primary_key: vec!["id".into()],
+                    backup: Default::default(),
                 },
             )
             .await

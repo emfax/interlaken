@@ -48,6 +48,7 @@ pub type Row = Vec<Datum>;
 ///         ColumnDef::new("email", ColumnType::Text),
 ///     ],
 ///     primary_key: vec!["id".into()],
+///     backup: Default::default(),
 /// }).await?;
 /// rows::insert(&txn, &users, vec![Datum::Int8(1), Datum::Text("a@example.com".into())]).await?;
 /// txn.next_statement();

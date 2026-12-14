@@ -96,6 +96,9 @@ impl Subscription {
             })
             .collect();
         let table_id = i32::try_from(def.id.get()).expect("table IDs fit i32");
+        if interlaken_storage::catalog::table_backup(table_id) == interlaken_storage::catalog::TableBackup::Separate {
+            return Err(crate::feed::separate_feed(table));
+        }
         let feed = engine
             .changes(ChangeFilter::tables([table]).keys_only(), Some(position))
             .await?;

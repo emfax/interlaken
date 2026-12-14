@@ -34,7 +34,7 @@ mod encode;
 mod error;
 mod order;
 mod row;
-mod tags;
+pub(crate) mod tags;
 mod versioned;
 
 pub use column_type::{ColumnType, ElementType};

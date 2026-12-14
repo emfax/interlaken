@@ -50,6 +50,7 @@ use bytes::Bytes;
 
 use crate::changes::ChangeRetention;
 use crate::commit::{CommitClock, CommitHistory, CommitRequest, LogEntry, LogWrite};
+use crate::engine::spaces::Sections;
 use crate::engine::{Engine, ExportCursor, Staged, Staging};
 use crate::pool::StoragePool;
 use crate::{Error, Result, Timestamp};
@@ -523,9 +524,9 @@ impl ReadySnapshot {
     ///
     /// Returns a storage error.
     pub async fn discard(self) -> Result<()> {
-        let keyspace = self.staged.keyspace;
+        let spaces = self.staged.spaces;
         self.pool
-            .run(move |engine: &Engine| engine.discard_staging(keyspace))
+            .run(move |engine: &Engine| engine.discard_staging(spaces))
             .await?
     }
 }
@@ -537,7 +538,7 @@ pub struct SnapshotView {
     /// fjall's consistent view.
     view: fjall::Snapshot,
     /// The data generation the view is of.
-    data: fjall::Keyspace,
+    data: crate::engine::spaces::Spaces,
 }
 
 impl std::fmt::Debug for SnapshotView {
@@ -585,7 +586,7 @@ impl SnapshotChunks {
             .view
             .pool
             .run(move |engine: &Engine| {
-                engine.export_chunk(&view, &data, &meta_keys, cursor, budget)
+                engine.export_chunk(&view, &data, Sections::All, &meta_keys, cursor, budget)
             })
             .await??;
         self.cursor = rest;

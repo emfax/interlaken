@@ -23,6 +23,17 @@ impl ColumnSpec {
     }
 }
 
+/// How a table is backed up (ADR-0045): with the database, or apart, in
+/// backups of its own and out of the main ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TableBackup {
+    /// In base backups and the log archive.
+    #[default]
+    Main,
+    /// Out of them, in separate backups (`:backup separate`).
+    Separate,
+}
+
 /// A new table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableSpec {
@@ -32,6 +43,8 @@ pub struct TableSpec {
     pub columns: Vec<ColumnSpec>,
     /// The primary key columns, by name, in key order.
     pub primary_key: Vec<String>,
+    /// How the table is backed up, fixed at creation (ADR-0045).
+    pub backup: TableBackup,
 }
 
 /// One key column of a new index.

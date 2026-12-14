@@ -280,6 +280,7 @@ pub(crate) async fn create_catalog_tables(txn: &Txn) -> Result<(), EngineError> 
                 name: name.into(),
                 columns,
                 primary_key: primary_key.into_iter().map(Into::into).collect(),
+                backup: Default::default(),
             },
         )
         .await?;
@@ -353,6 +354,7 @@ pub(crate) async fn membership_mirrors(txn: &Txn) -> Result<TableDef, EngineErro
                 int4("closure_paths"),
             ],
             primary_key: vec!["member".into(), "grp".into(), "edges".into()],
+            backup: Default::default(),
         },
     )
     .await?)

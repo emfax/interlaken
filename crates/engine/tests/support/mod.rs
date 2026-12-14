@@ -77,6 +77,7 @@ pub async fn setup(dir: &std::path::Path, mode: VerificationMode) -> FjallStorag
             name: name.into(),
             columns,
             primary_key: pk.into_iter().map(Into::into).collect(),
+            backup: Default::default(),
         };
         catalog::create_table(&txn, spec).await.unwrap();
     }

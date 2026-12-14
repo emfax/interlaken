@@ -77,6 +77,7 @@ async fn storage(dir: &std::path::Path) -> FjallStorage {
                 ColumnDef::new("b", ColumnType::Text),
             ],
             primary_key: vec!["id".into()],
+            backup: Default::default(),
         },
     )
     .await

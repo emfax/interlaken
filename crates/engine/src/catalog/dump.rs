@@ -59,6 +59,10 @@ fn table_statements(table: &IrTable) -> Result<Vec<DdlStatement>, EngineError> {
             .iter()
             .map(|&id| column_name(table, id))
             .collect::<Result<_, _>>()?,
+        backup: match i32::try_from(table.id.get()).map(interlaken_storage::catalog::table_backup) {
+            Ok(interlaken_storage::catalog::TableBackup::Separate) => interlaken_ir::ddl::TableBackup::Separate,
+            _ => interlaken_ir::ddl::TableBackup::Main,
+        },
     })];
     for index in &table.indexes {
         out.push(DdlStatement::CreateIndex(IndexSpec {

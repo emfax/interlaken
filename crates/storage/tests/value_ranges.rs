@@ -106,6 +106,7 @@ fn ranged_scans_match_filtering() {
                     ColumnDef::new("b", ColumnType::Text),
                 ],
                 primary_key: vec!["id".into()],
+                backup: Default::default(),
             },
         )
         .await

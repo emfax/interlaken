@@ -59,6 +59,7 @@ fn statement() -> impl Strategy<Value = DdlStatement> {
                     .map(|(n, t)| ColumnSpec::new(n, t))
                     .collect(),
                 primary_key,
+                backup: Default::default(),
             })
         },
     );

@@ -23,6 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::commit::LogEntry;
+use crate::engine::spaces::Sections;
 use crate::engine::{Engine, ExportCursor, Staging};
 use crate::pool::StoragePool;
 use crate::{Error, FjallStorage, Result, StorageOptions, Timestamp};
@@ -34,7 +35,7 @@ pub struct BackupChunks {
     /// fjall's consistent view.
     view: fjall::Snapshot,
     /// The data generation the view is of.
-    data: fjall::Keyspace,
+    data: crate::engine::spaces::Spaces,
     /// Roughly how many bytes each chunk holds.
     budget: usize,
     /// Where the next chunk resumes, or `None` once the last was returned.
@@ -73,7 +74,9 @@ impl BackupChunks {
         let (view, data, budget) = (self.view.clone(), self.data.clone(), self.budget);
         let (chunk, rest) = self
             .pool
-            .run_low(move |engine: &Engine| engine.export_chunk(&view, &data, &[], cursor, budget))
+            .run_low(move |engine: &Engine| {
+                engine.export_chunk(&view, &data, Sections::All, &[], cursor, budget)
+            })
             .await??;
         self.cursor = rest;
         Ok(Some(chunk))

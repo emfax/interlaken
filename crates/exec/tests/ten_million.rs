@@ -141,6 +141,7 @@ fn ten_million_rows_in_bounded_memory() {
                     ColumnDef::new("b", ColumnType::Text),
                 ],
                 primary_key: vec!["id".into()],
+                backup: Default::default(),
             },
         )
         .await

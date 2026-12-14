@@ -41,6 +41,7 @@ async fn table(txn: &Txn) -> Result<TableDef, EngineError> {
             name: NAMESPACES.into(),
             columns: vec![text("name"), text("owner_type"), text("owner_key")],
             primary_key: vec!["name".into()],
+            backup: Default::default(),
         },
     )
     .await?)

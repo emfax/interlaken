@@ -13,6 +13,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use fjall::Keyspace;
 
+use super::spaces::{Chained, Spaces};
+
 use super::stored::decode_stored;
 use crate::encoding::{split_versioned_key, versioned_key};
 use crate::scan::{Key, KeyRange, RowFilter};
@@ -27,12 +29,12 @@ type VisibleRow = (Key, Option<Bytes>);
 
 /// Read the newest version of each key at or below `snapshot`.
 pub(crate) fn read_many(
-    data: &Keyspace,
+    spaces: &Spaces,
     keys: &[Key],
     snapshot: Timestamp,
 ) -> Result<Vec<Option<Bytes>>> {
     keys.iter()
-        .map(|key| read_point(data, key, snapshot))
+        .map(|key| read_point(spaces.for_key(key), key, snapshot))
         .collect()
 }
 
@@ -89,12 +91,12 @@ pub(crate) struct ScanOutput {
 }
 
 /// Scan `job.range` at `job.snapshot`, merging the transaction's buffered writes.
-pub(crate) fn scan(data: &Keyspace, mut job: ScanJob) -> Result<ScanOutput> {
+pub(crate) fn scan(spaces: &Spaces, mut job: ScanJob) -> Result<ScanOutput> {
     if job.reverse {
         job.buffered.reverse();
     }
     let stored = VisibleVersions::new(
-        data.range(coarse_bounds(&job.range)),
+        spaces.range(coarse_bounds(&job.range)),
         &job.range,
         job.snapshot,
         job.reverse,
@@ -171,7 +173,7 @@ fn coarse_bounds(range: &KeyRange) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
 ///
 /// Tombstones are yielded as `None` so the caller can count them as examined.
 struct VisibleVersions<'r> {
-    iter: fjall::Iter,
+    iter: Chained,
     range: &'r KeyRange,
     snapshot: Timestamp,
     reverse: bool,
@@ -184,7 +186,7 @@ struct VisibleVersions<'r> {
 
 impl<'r> VisibleVersions<'r> {
     /// Construct the iterator over a fjall range iterator.
-    fn new(iter: fjall::Iter, range: &'r KeyRange, snapshot: Timestamp, reverse: bool) -> Self {
+    fn new(iter: Chained, range: &'r KeyRange, snapshot: Timestamp, reverse: bool) -> Self {
         Self {
             iter,
             range,
@@ -198,12 +200,12 @@ impl<'r> VisibleVersions<'r> {
 
     /// Read the next raw entry from fjall in scan order, split into tuple, version and record.
     fn next_entry(&mut self) -> Option<Result<(Bytes, Timestamp, Bytes)>> {
-        let guard = if self.reverse {
+        let pair = if self.reverse {
             self.iter.next_back()
         } else {
             self.iter.next()
         }?;
-        Some(guard.into_inner().map_err(Into::into).and_then(|(k, v)| {
+        Some(pair.map_err(Into::into).and_then(|(k, v)| {
             let k = Bytes::from(k);
             let (tuple, ts) = split_versioned_key(&k)?;
             let tuple = k.slice(..tuple.len());

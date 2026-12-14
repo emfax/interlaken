@@ -40,6 +40,7 @@ async fn setup(dir: &tempfile::TempDir) -> FjallStorage {
                 ColumnDef::new("team", ColumnType::Int4),
             ],
             primary_key: vec!["id".into()],
+            backup: Default::default(),
         },
     )
     .await

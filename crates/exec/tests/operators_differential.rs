@@ -1093,6 +1093,7 @@ fn operators_agree_with_interpreter() {
                     .map(|(name, ty)| ColumnDef::new(*name, ty.stored()))
                     .collect(),
                 primary_key: vec!["id".into()],
+                backup: Default::default(),
             };
             catalog::create_table(&txn, spec).await.unwrap();
         }

@@ -15,6 +15,13 @@ impl TableId {
     pub const fn get(self) -> i32 {
         self.0
     }
+
+    /// Return how the table with this ID is backed up: separate tables
+    /// have IDs at or above 2^30, so every key says which it is (ADR-0045).
+    #[must_use]
+    pub const fn backup(self) -> TableBackup {
+        if self.0 >= crate::engine::spaces::SEPARATE_TABLE_BASE { TableBackup::Separate } else { TableBackup::Main }
+    }
 }
 
 /// Identifies an index. Index 0 of every table is its primary row storage.
@@ -145,6 +152,12 @@ impl TableDef {
         &self.name
     }
 
+    /// Return how the table is backed up (ADR-0045).
+    #[must_use]
+    pub fn backup(&self) -> TableBackup {
+        self.id.backup()
+    }
+
     /// Return the schema version, incremented by every DDL change to the table.
     #[must_use]
     pub fn schema_version(&self) -> u32 {
@@ -197,6 +210,25 @@ pub struct TableSpec {
     pub columns: Vec<ColumnDef>,
     /// Names of the primary key columns, in key order.
     pub primary_key: Vec<String>,
+    /// How the table is backed up, fixed when it's created (ADR-0045).
+    pub backup: TableBackup,
+}
+
+/// Return how the table with raw ID `id` is backed up (ADR-0045).
+#[must_use]
+pub const fn table_backup(id: i32) -> TableBackup {
+    TableId(id).backup()
+}
+
+/// How a table is backed up (ADR-0045).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TableBackup {
+    /// With the database: in base backups and the log archive.
+    #[default]
+    Main,
+    /// Apart: in a keyspace of its own, left out of base backups and the
+    /// log archive, and exported by `backup_separate`.
+    Separate,
 }
 
 /// What [`create_index`](crate::catalog::create_index) creates.

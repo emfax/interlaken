@@ -395,6 +395,7 @@ fn storage(runtime: &tokio::runtime::Runtime, dir: &std::path::Path) -> FjallSto
                     })
                     .collect(),
                 primary_key: key.iter().map(|k| (*k).to_owned()).collect(),
+                backup: Default::default(),
             };
             catalog::create_table(&txn, spec).await.unwrap();
         }

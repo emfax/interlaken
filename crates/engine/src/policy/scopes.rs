@@ -47,6 +47,7 @@ async fn table(
             name: name.into(),
             columns,
             primary_key: vec![key.into()],
+            backup: Default::default(),
         },
     )
     .await?)

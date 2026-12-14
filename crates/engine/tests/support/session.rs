@@ -65,6 +65,7 @@ pub fn table(name: &str, columns: &[(&str, &str)], primary_key: &[&str]) -> Tabl
             .map(|(n, t)| ColumnSpec::new(*n, ty(t)))
             .collect(),
         primary_key: primary_key.iter().map(|k| (*k).to_owned()).collect(),
+        backup: Default::default(),
     }
 }
 
@@ -82,6 +83,7 @@ pub async fn install(admin: &mut Session, ir: &InMemoryCatalog) {
                     .map(|c| ColumnSpec::new(c.name.as_str(), c.ty.clone()))
                     .collect(),
                 primary_key: def.primary_key.iter().map(|c| name(*c)).collect(),
+                backup: Default::default(),
             })
             .await
             .unwrap();

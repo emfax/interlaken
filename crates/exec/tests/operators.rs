@@ -154,6 +154,7 @@ async fn storage_with(dir: &std::path::Path, n: i64) -> FjallStorage {
             ColumnDef::new("b", ColumnType::Text),
         ],
         primary_key: vec!["id".into()],
+        backup: Default::default(),
     };
     let table = catalog::create_table(&txn, spec).await.unwrap();
     for i in 0..n {

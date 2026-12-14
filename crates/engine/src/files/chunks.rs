@@ -73,6 +73,7 @@ pub(crate) async fn chunks_table(txn: &Txn) -> Result<TableDef, EngineError> {
                 not_null("written", ColumnType::Int8),
             ],
             primary_key: vec!["namespace".into(), "hash".into()],
+            backup: Default::default(),
         },
     )
     .await?)
@@ -92,6 +93,7 @@ pub(crate) async fn trash_table(txn: &Txn) -> Result<TableDef, EngineError> {
                 ColumnDef::new("object", ColumnType::Text).not_null(),
             ],
             primary_key: vec!["store".into(), "object".into()],
+            backup: Default::default(),
         },
     )
     .await?)

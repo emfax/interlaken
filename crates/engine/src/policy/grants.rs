@@ -276,6 +276,7 @@ async fn grants_table(txn: &Txn) -> Result<TableDef, EngineError> {
                 ColumnDef::new("at", ColumnType::Int8).not_null(),
             ],
             primary_key: vec!["scope".into(), "type".into(), "kind".into(), "actions".into()],
+            backup: Default::default(),
         },
     )
     .await?)

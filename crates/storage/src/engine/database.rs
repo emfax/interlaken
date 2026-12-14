@@ -12,6 +12,7 @@ use super::meta::{
     encode_timestamp,
 };
 use super::snapshot::{self, Decoder, Event, ExportCursor};
+use super::spaces::{Sections, Spaces};
 use super::stored::{StoredValue, decode_stored, encode_stored};
 use crate::changes::{ChangeEntry, durable_key};
 use crate::commit::LogEntry;
@@ -30,6 +31,9 @@ pub(crate) const MIN_MEMTABLE_BYTES: u64 = 1024 * 1024;
 
 /// Name of the versioned keyspace holding rows, index entries and the catalog.
 const DATA_KEYSPACE: &str = "data";
+/// Name of the versioned keyspace holding separately backed-up tables
+/// (ADR-0045).
+const SEPARATE_KEYSPACE: &str = "separate";
 /// Name of the unversioned keyspace holding engine state.
 const META_KEYSPACE: &str = "meta";
 /// Name of the keyspace holding commit log entries by index (ADR-0037).
@@ -90,12 +94,12 @@ pub(crate) struct EngineSample {
     pub(crate) compacting: std::time::Duration,
 }
 
-/// The current generation of the versioned keyspace.
+/// The current generation of the versioned keyspaces.
 struct DataKeyspace {
     /// Its generation: 0 for the original `data` keyspace.
     generation: u64,
-    /// The keyspace.
-    keyspace: Keyspace,
+    /// The keyspaces.
+    spaces: Spaces,
 }
 
 /// Values at least this large are kept apart from the keys in the `data`
@@ -117,19 +121,25 @@ fn data_options(memtable_bytes: u64) -> KeyspaceCreateOptions {
 /// Return the name of data keyspace generation `generation`: `data` for the
 /// first, so databases from before generations open unchanged.
 fn data_name(generation: u64) -> String {
-    if generation == 0 {
-        DATA_KEYSPACE.to_owned()
-    } else {
-        format!("{DATA_KEYSPACE}.{generation}")
-    }
+    space_name(DATA_KEYSPACE, generation)
+}
+
+/// Return the name of keyspace `base` in generation `generation`.
+fn space_name(base: &str, generation: u64) -> String {
+    if generation == 0 { base.to_owned() } else { format!("{base}.{generation}") }
+}
+
+/// Return the options of a `separate` keyspace: small rows, such as keys.
+fn separate_options(memtable_bytes: u64) -> KeyspaceCreateOptions {
+    KeyspaceCreateOptions::default().max_memtable_size(memtable_bytes)
 }
 
 /// A snapshot being received into a new data generation (ADR-0038).
 pub(crate) struct Staging {
     /// The generation being filled.
     generation: u64,
-    /// Its keyspace.
-    keyspace: Keyspace,
+    /// Its keyspaces.
+    spaces: Spaces,
     /// Decodes and checks the chunks as they arrive.
     decoder: Decoder,
     /// The snapshot's `meta` entries.
@@ -141,8 +151,8 @@ pub(crate) struct Staging {
 pub(crate) struct Staged {
     /// The generation.
     generation: u64,
-    /// Its keyspace.
-    pub(crate) keyspace: Keyspace,
+    /// Its keyspaces.
+    pub(crate) spaces: Spaces,
     /// The snapshot's `meta` entries.
     meta: Vec<(Vec<u8>, Vec<u8>)>,
     /// The snapshot's last commit timestamp.
@@ -213,7 +223,7 @@ impl Engine {
         for name in stale
             .into_iter()
             .flatten()
-            .map(data_name)
+            .flat_map(|g| [data_name(g), space_name(SEPARATE_KEYSPACE, g)])
             .chain([OLD_SNAPSHOT_KEYSPACE.to_owned()])
         {
             if db.keyspace_exists(&name) {
@@ -222,6 +232,7 @@ impl Engine {
             }
         }
         let data = db.keyspace(&data_name(generation), || data_options(memtable_bytes))?;
+        let separate = db.keyspace(&space_name(SEPARATE_KEYSPACE, generation), || separate_options(memtable_bytes))?;
         let log = db.keyspace(LOG_KEYSPACE, create)?;
         let replica_log = db.keyspace(REPLICA_LOG_KEYSPACE, create)?;
         let changes = db.keyspace(CHANGES_KEYSPACE, create)?;
@@ -229,7 +240,7 @@ impl Engine {
             db,
             data: Arc::new(RwLock::new(DataKeyspace {
                 generation,
-                keyspace: data,
+                spaces: Spaces { data, separate },
             })),
             meta,
             log,
@@ -286,10 +297,16 @@ impl Engine {
     /// Return the current generation of the versioned `data` keyspace.
     /// The handle is cheap to clone, and stays usable after a switch.
     pub(crate) fn data(&self) -> Keyspace {
+        self.spaces().data
+    }
+
+    /// Return the current generation of both versioned keyspaces, `data`
+    /// and `separate` (ADR-0045). The handles stay usable after a switch.
+    pub(crate) fn spaces(&self) -> Spaces {
         self.data
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .keyspace
+            .spaces
             .clone()
     }
 
@@ -318,10 +335,10 @@ impl Engine {
             Durability::Sync => PersistMode::SyncAll,
             Durability::Buffered => PersistMode::Buffer,
         };
-        let data = self.data();
+        let spaces = self.spaces();
         let mut batch = self.db.batch().durability(Some(mode));
         for (ts, key, value) in writes {
-            batch.insert(&data, versioned_key(key, ts), encode_stored(value));
+            batch.insert(spaces.for_key(key), versioned_key(key, ts), encode_stored(value));
         }
         self.batch_changes(&mut batch, changes);
         batch.insert(&self.meta, LAST_COMMIT_TS_KEY, encode_timestamp(last));
@@ -471,12 +488,12 @@ impl Engine {
     /// replaying it on open restores anything a crash loses. `changes` are
     /// written to the durable change log in the same batch (ADR-0040).
     pub(crate) fn apply_entry(&self, entry: &LogEntry, changes: &[Arc<ChangeEntry>]) -> Result<()> {
-        let data = self.data();
+        let spaces = self.spaces();
         let mut batch = self.db.batch();
         self.batch_changes(&mut batch, changes);
         for (ts, write) in entry.versions() {
             batch.insert(
-                &data,
+                spaces.for_key(&write.key),
                 versioned_key(&write.key, ts),
                 encode_stored(write.value.as_deref()),
             );
@@ -564,11 +581,11 @@ impl Engine {
         meta: &[(Vec<u8>, Vec<u8>)],
         changes: &[Arc<ChangeEntry>],
     ) -> Result<()> {
-        let data = self.data();
+        let spaces = self.spaces();
         let mut batch = self.db.batch();
         self.batch_changes(&mut batch, changes);
         for (ts, key, value) in writes {
-            batch.insert(&data, versioned_key(key, ts), encode_stored(value));
+            batch.insert(spaces.for_key(key), versioned_key(key, ts), encode_stored(value));
         }
         if let Some(last) = last {
             batch.insert(&self.meta, LAST_COMMIT_TS_KEY, encode_timestamp(last));
@@ -665,13 +682,13 @@ impl Engine {
         Ok(())
     }
 
-    /// Return a consistent view of every keyspace, with the data keyspace
-    /// it is a view of, for exporting a snapshot.
-    pub(crate) fn view(&self) -> (fjall::Snapshot, Keyspace) {
+    /// Return a consistent view of every keyspace, with the versioned
+    /// keyspaces it is a view of, for exporting a snapshot.
+    pub(crate) fn view(&self) -> (fjall::Snapshot, Spaces) {
         // Read the data generation first: a switch after it leaves the view
         // seeing the old generation as it was, which is still consistent.
-        let data = self.data();
-        (self.db.snapshot(), data)
+        let spaces = self.spaces();
+        (self.db.snapshot(), spaces)
     }
 
     /// Encode the next chunk of the current data in `view` (ADR-0038; see
@@ -680,11 +697,13 @@ impl Engine {
     /// leaving out keys whose newest version is a deletion. A chunk ends
     /// after the key that takes it past `budget` bytes. Return the chunk and
     /// where the next one resumes, or `None` after the last chunk, which
-    /// holds the trailer.
+    /// holds the trailer. `sections` says which versioned keyspaces it
+    /// covers (ADR-0045): both for a replica, one for a backup.
     pub(crate) fn export_chunk(
         &self,
         view: &fjall::Snapshot,
-        data: &Keyspace,
+        spaces: &Spaces,
+        sections: Sections,
         meta_keys: &[Vec<u8>],
         mut cursor: ExportCursor,
         budget: usize,
@@ -720,8 +739,9 @@ impl Engine {
             None => std::ops::Bound::Unbounded,
         };
         let mut decided: Option<Vec<u8>> = None;
-        for item in view.range(data, (start, std::ops::Bound::Unbounded)) {
-            let (versioned, value) = item.into_inner()?;
+        let versions = spaces.range_in((start, std::ops::Bound::Unbounded), sections, |ks, b| view.range(ks, b));
+        for item in versions {
+            let (versioned, value) = item?;
             let (key, ts) = split_versioned_key(&versioned)?;
             if decided.as_deref() == Some(key) || ts > last {
                 continue;
@@ -747,11 +767,17 @@ impl Engine {
     pub(crate) fn export(
         &self,
         view: &fjall::Snapshot,
-        data: &Keyspace,
+        spaces: &Spaces,
         meta_keys: &[Vec<u8>],
     ) -> Result<Vec<u8>> {
-        let (out, rest) =
-            self.export_chunk(view, data, meta_keys, ExportCursor::default(), usize::MAX)?;
+        let (out, rest) = self.export_chunk(
+            view,
+            spaces,
+            Sections::All,
+            meta_keys,
+            ExportCursor::default(),
+            usize::MAX,
+        )?;
         debug_assert!(rest.is_none(), "an unlimited chunk holds everything");
         Ok(out)
     }
@@ -792,15 +818,19 @@ impl Engine {
             .unwrap_or_else(PoisonError::into_inner)
             .generation
             + 1;
-        let name = data_name(generation);
-        let create = || data_options(self.memtable_bytes);
-        if self.db.keyspace_exists(&name) {
-            let stale = self.db.keyspace(&name, create)?;
-            self.db.delete_keyspace(stale)?;
+        let (data_ks, separate_ks) = (data_name(generation), space_name(SEPARATE_KEYSPACE, generation));
+        for name in [&data_ks, &separate_ks] {
+            if self.db.keyspace_exists(name) {
+                let stale = self.db.keyspace(name, || data_options(self.memtable_bytes))?;
+                self.db.delete_keyspace(stale)?;
+            }
         }
         Ok(Staging {
             generation,
-            keyspace: self.db.keyspace(&name, create)?,
+            spaces: Spaces {
+                data: self.db.keyspace(&data_ks, || data_options(self.memtable_bytes))?,
+                separate: self.db.keyspace(&separate_ks, || separate_options(self.memtable_bytes))?,
+            },
             decoder: Decoder::new(),
             meta: Vec::new(),
         })
@@ -811,7 +841,7 @@ impl Engine {
     /// timestamps, unsynced.
     pub(crate) fn stage_chunk(&self, staging: &mut Staging, chunk: &[u8]) -> Result<()> {
         let Staging {
-            keyspace,
+            spaces,
             decoder,
             meta,
             ..
@@ -821,7 +851,7 @@ impl Engine {
             match event {
                 Event::Meta(key, value) => meta.push((key.to_vec(), value.to_vec())),
                 Event::Entry(key, ts, value) => {
-                    batch.insert(keyspace, versioned_key(key, ts), encode_stored(Some(value)));
+                    batch.insert(spaces.for_key(key), versioned_key(key, ts), encode_stored(Some(value)));
                 }
             }
             Ok(())
@@ -838,15 +868,16 @@ impl Engine {
         self.persist()?;
         Ok(Staged {
             generation: staging.generation,
-            keyspace: staging.keyspace,
+            spaces: staging.spaces,
             meta: staging.meta,
             last,
         })
     }
 
     /// Remove a data generation that will never be switched to.
-    pub(crate) fn discard_staging(&self, keyspace: Keyspace) -> Result<()> {
-        self.db.delete_keyspace(keyspace)?;
+    pub(crate) fn discard_staging(&self, spaces: Spaces) -> Result<()> {
+        self.db.delete_keyspace(spaces.data)?;
+        self.db.delete_keyspace(spaces.separate)?;
         Ok(())
     }
 
@@ -884,10 +915,11 @@ impl Engine {
             &mut *self.data.write().unwrap_or_else(PoisonError::into_inner),
             DataKeyspace {
                 generation: staged.generation,
-                keyspace: staged.keyspace,
+                spaces: staged.spaces,
             },
         );
-        self.db.delete_keyspace(old.keyspace)?;
+        self.db.delete_keyspace(old.spaces.data)?;
+        self.db.delete_keyspace(old.spaces.separate)?;
         Ok(staged.last)
     }
 
@@ -901,16 +933,18 @@ impl Engine {
         match staged {
             Ok(staged) => self.switch_to(staged),
             Err(error) => {
-                let name = data_name(
-                    self.data
-                        .read()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .generation
-                        + 1,
-                );
+                let generation = self
+                    .data
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .generation
+                    + 1;
                 let create =
                     || KeyspaceCreateOptions::default().max_memtable_size(self.memtable_bytes);
-                self.discard_staging(self.db.keyspace(&name, create)?)?;
+                self.discard_staging(Spaces {
+                    data: self.db.keyspace(&data_name(generation), create)?,
+                    separate: self.db.keyspace(&space_name(SEPARATE_KEYSPACE, generation), create)?,
+                })?;
                 Err(error)
             }
         }
@@ -943,10 +977,10 @@ impl Engine {
         if keys.is_empty() {
             return Ok(());
         }
-        let data = self.data();
+        let spaces = self.spaces();
         let mut batch = self.db.batch();
         for key in keys {
-            batch.remove(&data, key);
+            batch.remove(spaces.for_key(&key), key);
         }
         batch.commit()?;
         Ok(())
@@ -968,8 +1002,9 @@ impl Engine {
     pub(crate) fn sample(&self) -> Result<EngineSample> {
         let total = self.db.disk_space()?;
         let journal = self.db.journal_disk_space()?;
-        let data = self.data();
-        let data_bytes = data.disk_space();
+        let spaces = self.spaces();
+        let data = &spaces.data;
+        let data_bytes = data.disk_space() + spaces.separate.disk_space();
         Ok(EngineSample {
             data_bytes,
             journal_bytes: journal,
@@ -1002,6 +1037,7 @@ impl Engine {
     fn initialise_meta(&self) -> Result<()> {
         if !self.meta.is_empty()?
             || !self.data().is_empty()?
+            || !self.spaces().separate.is_empty()?
             || !self.log.is_empty()?
             || !self.replica_log.is_empty()?
         {

@@ -143,6 +143,7 @@ pub async fn create_policy_tables(txn: &Txn, settings: &PolicySettings) -> Resul
             name: name.into(),
             columns,
             primary_key: pk.into_iter().map(Into::into).collect(),
+            backup: Default::default(),
         };
         catalog::create_table(txn, spec).await?;
     }

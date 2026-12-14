@@ -157,6 +157,7 @@ fn batched_writes_match_single_row_writes() {
                     ColumnDef::new("score", ColumnType::Int4).not_null(),
                 ],
                 primary_key: vec!["id".into()],
+                backup: Default::default(),
             },
         )
         .await

@@ -41,6 +41,7 @@ async fn create(storage: &FjallStorage) -> TableDef {
                 ColumnDef::new("n", ColumnType::Int8),
             ],
             primary_key: vec!["id".into()],
+            backup: Default::default(),
         },
     )
     .await

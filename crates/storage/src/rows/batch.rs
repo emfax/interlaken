@@ -160,6 +160,7 @@ fn prepare_insert<'t>(table: &'t TableDef, row: &[Datum]) -> Result<PreparedInse
 ///     name: "t".into(),
 ///     columns: vec![ColumnDef::new("id", ColumnType::Int8)],
 ///     primary_key: vec!["id".into()],
+///     backup: Default::default(),
 /// }).await?;
 /// rows::insert_many(&txn, &t, vec![vec![Datum::Int8(1)], vec![Datum::Int8(2)]]).await?;
 /// // A batch whose rows collide fails like two single inserts would.

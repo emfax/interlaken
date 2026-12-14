@@ -118,6 +118,7 @@ impl Fixture {
                     name: def.name.last().to_string(),
                     columns,
                     primary_key,
+                    backup: Default::default(),
                 };
                 catalog::create_table(&txn, spec).await.unwrap();
             }

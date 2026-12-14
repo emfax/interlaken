@@ -86,6 +86,7 @@ pub(crate) async fn settings_table(txn: &Txn) -> Result<TableDef, EngineError> {
                 ColumnDef::new("prefix", ColumnType::Text),
             ],
             primary_key: vec!["namespace".into()],
+            backup: Default::default(),
         },
     )
     .await?)
@@ -287,6 +288,7 @@ async fn defaults_table(txn: &Txn) -> Result<TableDef, EngineError> {
                 ColumnDef::new("store", ColumnType::Text),
             ],
             primary_key: vec!["id".into()],
+            backup: Default::default(),
         },
     )
     .await?)

@@ -5,6 +5,7 @@ pub(crate) mod gc;
 mod meta;
 pub(crate) mod mvcc;
 pub(crate) mod snapshot;
+pub(crate) mod spaces;
 mod stored;
 
 pub use database::Engine;

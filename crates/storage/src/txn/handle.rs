@@ -165,7 +165,7 @@ impl Txn {
                 .0
                 .shared
                 .pool
-                .run(move |engine| mvcc::read_many(&engine.data(), &missing_keys, snapshot))
+                .run(move |engine| mvcc::read_many(&engine.spaces(), &missing_keys, snapshot))
                 .await??;
             // GC may have removed versions this read needed once the pin expired.
             self.check_age()?;
@@ -223,7 +223,7 @@ impl Txn {
             .pool
             .run(move |engine| {
                 jobs.into_iter()
-                    .map(|job| job.map(|job| mvcc::scan(&engine.data(), job)).transpose())
+                    .map(|job| job.map(|job| mvcc::scan(&engine.spaces(), job)).transpose())
                     .collect::<Result<Vec<_>>>()
             })
             .await??;
@@ -290,7 +290,7 @@ impl Txn {
             .0
             .shared
             .pool
-            .run(move |engine| mvcc::scan(&engine.data(), job))
+            .run(move |engine| mvcc::scan(&engine.spaces(), job))
             .await??;
         // GC may have removed versions this scan needed once the pin expired.
         self.check_age()?;

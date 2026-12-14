@@ -6,6 +6,6 @@ mod statement;
 
 pub use specs::{
     AttributeSpec, ColumnSpec, EntitySpec, ForeignKeySpec, IndexKey, IndexSpec, MembershipSpec,
-    ReferentialAction, TableSpec,
+    ReferentialAction, TableBackup, TableSpec,
 };
 pub use statement::{DdlStatement, Statement};

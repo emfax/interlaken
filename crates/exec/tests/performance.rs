@@ -63,6 +63,7 @@ async fn storage(dir: &std::path::Path) -> FjallStorage {
             ColumnDef::new("r", ColumnType::Int8),
         ],
         primary_key: vec!["id".into()],
+        backup: Default::default(),
     };
     catalog::create_table(&txn, spec).await.unwrap();
     for (name, column, unique) in [("t_a", "a", false), ("t_r", "r", true)] {

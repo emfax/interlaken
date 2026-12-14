@@ -28,6 +28,15 @@ pub struct ChangeFilter {
     rows: bool,
 }
 
+
+/// Refuse a change feed over separately backed-up table `name`: a feed
+/// copies rows to where their backups' retention can't follow, so the
+/// change log leaves those tables out (ADR-0045 §2).
+pub(crate) fn separate_feed(name: &str) -> EngineError {
+    EngineError::NotSupported(format!(
+        "{name} is separately backed up, so its changes aren't in the change log and it can't be followed"
+    ))
+}
 impl ChangeFilter {
     /// Deliver changes to the named tables.
     ///
@@ -165,6 +174,9 @@ impl ChangeFeed {
                 let def = catalog::table(&txn, name).await?.ok_or_else(|| {
                     EngineError::Storage(Error::Catalog(CatalogError::NoSuchTable(name.clone())))
                 })?;
+                if def.backup() == catalog::TableBackup::Separate {
+                    return Err(separate_feed(name));
+                }
                 named.insert(name.clone(), def.id());
             }
             txn.abort();
