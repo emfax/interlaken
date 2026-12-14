@@ -20,6 +20,14 @@
 //! the closure table of its two types, so the planner requires the declared
 //! memberships to be closed under composition for the types involved.
 //!
+//! A membership declared by several namespaces (ADR-0046 §4) has a
+//! source per namespace, each with its own edges table and closure table.
+//! The closure is one, over every source's edges: the first source's table
+//! is read, and every change is written to each source's table alike, so
+//! any of them is complete. [`count_edges`] adds or takes away one source's
+//! edges, when it is declared over existing rows or dropped, and
+//! [`copy_closure`] fills a new source's closure table from the first's.
+//!
 //! Storage reads hide the current statement's writes (ADR-0026), so the
 //! maintainer keeps the statement's counts in memory and writes each
 //! changed pair once per batch. Every closure range it reads is registered
@@ -39,8 +47,10 @@ use interlaken_storage::catalog::TableDef as StoredTable;
 use interlaken_storage::encoding::{ColumnType, Datum as Stored};
 use interlaken_storage::rows::{self, RowScan};
 
+use interlaken_ir::catalog::MembershipDef;
+
 use crate::error::ExecError;
-use crate::memory::Reservation;
+use crate::memory::{QueryMemory, Reservation};
 
 /// One closure table and where its columns are.
 #[derive(Clone, Debug)]
@@ -49,6 +59,18 @@ struct ClosureTable {
     member: Ident,
     /// The ancestor's entity type.
     group: Ident,
+    /// The table.
+    table: Arc<TableDef>,
+    /// Positions of the descendant, ancestor and path count columns.
+    columns: (usize, usize, usize),
+    /// The other sources' closure tables, written alike (ADR-0046 §4).
+    mirrors: Vec<Mirror>,
+}
+
+/// A source's closure table: for the first source, the one read; for
+/// others, written alike.
+#[derive(Clone, Debug)]
+struct Mirror {
     /// The table.
     table: Arc<TableDef>,
     /// Positions of the descendant, ancestor and path count columns.
@@ -111,11 +133,7 @@ impl ClosurePlan {
     /// not its descendant and ancestor columns; [`ExecError::Catalog`] if
     /// a declared table is missing.
     pub fn for_table(catalog: &dyn Catalog, table: TableId) -> Result<Option<Self>, ExecError> {
-        let memberships: Vec<_> = catalog
-            .entities()
-            .iter()
-            .flat_map(|e| catalog.memberships_of(&e.name))
-            .collect();
+        let memberships = catalog.all_membership_sources();
         let hierarchies: Vec<Hierarchy> = memberships
             .iter()
             .filter(|m| m.edges == table)
@@ -170,32 +188,22 @@ impl ClosurePlan {
         if self.by_types.contains_key(&key) {
             return Ok(());
         }
-        let def = catalog.membership(member, group).ok_or_else(|| {
-            ExecError::Unsupported(format!(
+        let sources = catalog.membership_sources(member, group);
+        let Some((first, others)) = sources.split_first() else {
+            return Err(ExecError::Unsupported(format!(
                 "maintaining closures needs a membership of {member} in {group}, \
                  since edge changes connect them"
-            ))
-        })?;
-        let table = catalog.table_by_id(def.closure).ok_or_else(|| {
-            ExecError::Catalog(format!("closure table of {member} in {group} is missing"))
-        })?;
-        let (d, a, p) = def.closure_columns;
-        let mut key_columns: Vec<_> = table.primary_key.clone();
-        key_columns.sort_unstable();
-        let mut expected = vec![d, a];
-        expected.sort_unstable();
-        if key_columns != expected {
-            return Err(ExecError::Unsupported(format!(
-                "closure table {} must have its descendant and ancestor columns as its primary key",
-                table.name
             )));
-        }
+        };
+        let Mirror { table, columns } = closure_table(catalog, first)?;
+        let mirrors = others.iter().map(|other| closure_table(catalog, other)).collect::<Result<_, _>>()?;
         self.by_types.insert(key, self.closures.len());
         self.closures.push(ClosureTable {
             member: member.clone(),
             group: group.clone(),
             table,
-            columns: (position(d), position(a), position(p)),
+            columns,
+            mirrors,
         });
         Ok(())
     }
@@ -205,7 +213,8 @@ impl ClosurePlan {
     pub fn table_names(&self) -> Vec<String> {
         self.closures
             .iter()
-            .map(|c| c.table.name.joined())
+            .flat_map(|c| std::iter::once(&c.table).chain(c.mirrors.iter().map(|m| &m.table)))
+            .map(|t| t.name.joined())
             .collect()
     }
 
@@ -213,6 +222,32 @@ impl ClosurePlan {
     fn index(&self, member: &Ident, group: &Ident) -> Option<usize> {
         self.by_types.get(&(member.clone(), group.clone())).copied()
     }
+}
+
+/// Return a membership source's closure table, with the positions of its
+/// descendant, ancestor and path count columns.
+///
+/// # Errors
+///
+/// Returns [`ExecError::Catalog`] if the table is missing, or
+/// [`ExecError::Unsupported`] if its primary key isn't its descendant and
+/// ancestor columns.
+fn closure_table(catalog: &dyn Catalog, def: &MembershipDef) -> Result<Mirror, ExecError> {
+    let table = catalog.table_by_id(def.closure).ok_or_else(|| {
+        ExecError::Catalog(format!("closure table of {} in {} is missing", def.member, def.group))
+    })?;
+    let (d, a, p) = def.closure_columns;
+    let mut key_columns: Vec<_> = table.primary_key.clone();
+    key_columns.sort_unstable();
+    let mut expected = vec![d, a];
+    expected.sort_unstable();
+    if key_columns != expected {
+        return Err(ExecError::Unsupported(format!(
+            "closure table {} must have its descendant and ancestor columns as its primary key",
+            table.name
+        )));
+    }
+    Ok(Mirror { table, columns: (position(d), position(a), position(p)) })
 }
 
 /// Return the closure plan for DML on `table`, refusing DML on a closure
@@ -226,11 +261,7 @@ pub(crate) fn guard_dml(
     catalog: &dyn Catalog,
     table: &TableDef,
 ) -> Result<Option<Arc<ClosurePlan>>, ExecError> {
-    let maintained = catalog
-        .entities()
-        .iter()
-        .flat_map(|e| catalog.memberships_of(&e.name))
-        .any(|m| m.closure == table.id);
+    let maintained = catalog.all_membership_sources().iter().any(|m| m.closure == table.id);
     if maintained {
         return Err(ExecError::PermissionDenied {
             table: table.name.joined(),
@@ -252,14 +283,14 @@ pub(crate) fn check_single_maintainer(root: &crate::physical::Physical) -> Resul
         if let Op::Insert { dml, .. } | Op::Update { dml, .. } | Op::Delete { dml, .. } = &node.op
             && let Some(plan) = &dml.closure
         {
-            for c in &plan.closures {
-                if out.contains(&c.table.id) {
+            for t in plan.closures.iter().flat_map(|c| std::iter::once(&c.table).chain(c.mirrors.iter().map(|m| &m.table))) {
+                if out.contains(&t.id) {
                     return Err(ExecError::Unsupported(format!(
                         "two writes in one statement maintaining closure table {}",
-                        c.table.name
+                        t.name
                     )));
                 }
-                out.push(c.table.id);
+                out.push(t.id);
             }
         }
         node.op
@@ -307,6 +338,8 @@ pub(crate) struct Maintainer {
     plan: Arc<ClosurePlan>,
     /// The stored closure tables, looked up on first use.
     stored: Vec<Option<StoredTable>>,
+    /// The stored mirror tables, by closure and mirror, looked up on first use.
+    mirrors: BTreeMap<(usize, usize), StoredTable>,
     /// Path counts of the pairs the statement has read or changed.
     counts: BTreeMap<(usize, EntityKey, EntityKey), Count>,
     /// Edge changes not applied yet.
@@ -378,6 +411,7 @@ impl Maintainer {
         Self {
             plan,
             stored,
+            mirrors: BTreeMap::new(),
             counts: BTreeMap::new(),
             pending: Vec::new(),
             memory,
@@ -656,7 +690,8 @@ impl Maintainer {
         Ok(())
     }
 
-    /// Write every pair whose count changed since the last flush.
+    /// Write every pair whose count changed since the last flush, to the
+    /// closure table and each of its mirrors.
     async fn flush(&mut self, txn: &Txn) -> Result<(), ExecError> {
         let changed: Vec<_> = self
             .counts
@@ -666,24 +701,10 @@ impl Maintainer {
             .collect();
         for ((ci, d, a), count) in changed {
             let table = self.stored(txn, ci).await?;
-            let pk = self.primary_key(&table, ci, &d, &a)?;
-            let types = table.types();
-            let (dc, ac, pc) = self.plan.closures[ci].columns;
-            let row = || -> Result<Vec<Stored>, ExecError> {
-                let mut row = vec![Stored::Null; types.len()];
-                row[dc] = stored_value(&d, types[dc])?;
-                row[ac] = stored_value(&a, types[ac])?;
-                row[pc] = stored_count(count.current, types[pc])?;
-                Ok(row)
-            };
-            match (count.stored, count.current) {
-                (0, _) => rows::insert(txn, &table, row()?).await?,
-                (_, 0) => {
-                    rows::delete(txn, &table, &pk).await?;
-                }
-                _ => {
-                    rows::update(txn, &table, &pk, row()?).await?;
-                }
+            write_pair(txn, &table, self.plan.closures[ci].columns, &d, &a, count).await?;
+            for mi in 0..self.plan.closures[ci].mirrors.len() {
+                let table = self.mirror(txn, ci, mi).await?;
+                write_pair(txn, &table, self.plan.closures[ci].mirrors[mi].columns, &d, &a, count).await?;
             }
             if let Some(c) = self.counts.get_mut(&(ci, d, a)) {
                 c.stored = c.current;
@@ -691,6 +712,158 @@ impl Maintainer {
         }
         Ok(())
     }
+
+    /// Return the stored table of closure `ci`'s mirror `mi`, looking it up
+    /// on first use.
+    async fn mirror(&mut self, txn: &Txn, ci: usize, mi: usize) -> Result<StoredTable, ExecError> {
+        if let Some(t) = self.mirrors.get(&(ci, mi)) {
+            return Ok(t.clone());
+        }
+        let name = self.plan.closures[ci].mirrors[mi].table.name.joined();
+        let table = interlaken_storage::catalog::table(txn, &name)
+            .await?
+            .ok_or_else(|| ExecError::Catalog(format!("table {name} is not stored")))?;
+        self.mirrors.insert((ci, mi), table.clone());
+        Ok(table)
+    }
+}
+
+/// Write pair `(d, a)`'s change of path count to closure table `table`,
+/// whose descendant, ancestor and path count columns are `columns`.
+async fn write_pair(
+    txn: &Txn,
+    table: &StoredTable,
+    columns: (usize, usize, usize),
+    d: &EntityKey,
+    a: &EntityKey,
+    count: Count,
+) -> Result<(), ExecError> {
+    let (dc, ac, pc) = columns;
+    let types = table.types();
+    let pk = table
+        .primary_key()
+        .iter()
+        .map(|&c| stored_value(if c == dc { d } else { a }, types[c]))
+        .collect::<Result<Vec<_>, _>>()?;
+    let row = || -> Result<Vec<Stored>, ExecError> {
+        let mut row = vec![Stored::Null; types.len()];
+        row[dc] = stored_value(d, types[dc])?;
+        row[ac] = stored_value(a, types[ac])?;
+        row[pc] = stored_count(count.current, types[pc])?;
+        Ok(row)
+    };
+    match (count.stored, count.current) {
+        (0, _) => rows::insert(txn, table, row()?).await?,
+        (_, 0) => {
+            rows::delete(txn, table, &pk).await?;
+        }
+        _ => {
+            rows::update(txn, table, &pk, row()?).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Return the stored table `catalog` knows by id `table`, and its name.
+async fn stored_table(txn: &Txn, catalog: &dyn Catalog, table: TableId) -> Result<(StoredTable, String), ExecError> {
+    let name = catalog
+        .table_by_id(table)
+        .ok_or_else(|| ExecError::Catalog(format!("table {table:?} is missing")))?
+        .name
+        .joined();
+    let stored = interlaken_storage::catalog::table(txn, &name)
+        .await?
+        .ok_or_else(|| ExecError::Catalog(format!("table {name} is not stored")))?;
+    Ok((stored, name))
+}
+
+/// Add (`add`) or take away every edge in membership source `source`'s
+/// edges table to or from the closures they reach, as inserting or
+/// deleting them would (ADR-0046 §4): when a source is declared over
+/// existing edges, or dropped. `catalog` must hold `source`, and every
+/// membership the edges compose with.
+///
+/// # Errors
+///
+/// As for DML on the edges table: [`ExecError::MembershipCycle`] for an
+/// edge that would close a cycle, [`ExecError::Unsupported`] for a
+/// composed membership that isn't declared, a storage error, or
+/// [`ExecError::MemoryExceeded`] past `memory`'s budget.
+pub async fn count_edges(
+    txn: &Txn,
+    catalog: &dyn Catalog,
+    source: &MembershipDef,
+    add: bool,
+    memory: Arc<QueryMemory>,
+) -> Result<(), ExecError> {
+    let Some(mut plan) = ClosurePlan::for_table(catalog, source.edges)? else {
+        return Err(ExecError::Catalog(format!(
+            "no membership has the edges of {} in {}",
+            source.member, source.group
+        )));
+    };
+    let columns = (position(source.edge_columns.0), position(source.edge_columns.1));
+    plan.hierarchies
+        .retain(|h| h.member == source.member && h.group == source.group && h.edge_columns == columns);
+    let mut maintainer = Maintainer::new(Arc::new(plan), Reservation::new(memory, "ClosureMaintenance", None));
+    let (table, _) = stored_table(txn, catalog, source.edges).await?;
+    rows::register_scan_dependency(txn, &table, None, &[])?;
+    let mut scan = RowScan::prefix(Vec::new());
+    loop {
+        let batch = rows::scan(txn, &table, &scan).await?;
+        for row in &batch.rows {
+            let row: Vec<Datum> = row.iter().map(crate::operators::from_stored).collect();
+            if add {
+                maintainer.record(None, Some(&row))?;
+            } else {
+                maintainer.record(Some(&row), None)?;
+            }
+        }
+        maintainer.apply(txn).await?;
+        match batch.resume {
+            Some(resume) => scan.resume = Some(resume),
+            None => break,
+        }
+    }
+    Ok(())
+}
+
+/// Copy membership source `from`'s closure into source `to`'s closure
+/// table, which must be empty: a new source's mirror starts as the
+/// closure stands (ADR-0046 §4).
+///
+/// # Errors
+///
+/// Returns [`ExecError::Unsupported`] if `to`'s closure table has rows, or
+/// a storage error.
+pub async fn copy_closure(txn: &Txn, catalog: &dyn Catalog, from: &MembershipDef, to: &MembershipDef) -> Result<(), ExecError> {
+    let (source, _) = stored_table(txn, catalog, from.closure).await?;
+    let (target, target_name) = stored_table(txn, catalog, to.closure).await?;
+    if !rows::scan(txn, &target, &RowScan::prefix(Vec::new())).await?.rows.is_empty() {
+        return Err(ExecError::Unsupported(format!(
+            "closure table {target_name} must be empty when its membership is declared"
+        )));
+    }
+    let (fd, fa, fp) = (position(from.closure_columns.0), position(from.closure_columns.1), position(from.closure_columns.2));
+    let (td, ta, tp) = (position(to.closure_columns.0), position(to.closure_columns.1), position(to.closure_columns.2));
+    let types = target.types();
+    rows::register_scan_dependency(txn, &source, None, &[])?;
+    let mut scan = RowScan::prefix(Vec::new());
+    loop {
+        let batch = rows::scan(txn, &source, &scan).await?;
+        for row in &batch.rows {
+            let mut out = vec![Stored::Null; types.len()];
+            out[td] = stored_value(&stored_key(&row[fd])?, types[td])?;
+            out[ta] = stored_value(&stored_key(&row[fa])?, types[ta])?;
+            out[tp] = stored_count(count_of(&row[fp])?, types[tp])?;
+            rows::insert(txn, &target, out).await?;
+        }
+        match batch.resume {
+            Some(resume) => scan.resume = Some(resume),
+            None => break,
+        }
+    }
+    Ok(())
 }
 
 /// Render a key as in an entity reference.

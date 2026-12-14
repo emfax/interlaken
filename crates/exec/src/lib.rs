@@ -43,7 +43,7 @@ mod transaction;
 mod usage;
 
 pub use access::{Access, KeyBounds};
-pub use closure::ClosurePlan;
+pub use closure::{ClosurePlan, copy_closure, count_edges};
 pub use columnar::{arrow_type, build_array, datum_at, field};
 pub use error::ExecError;
 pub use exec::{BatchStream, ExecContext, OuterColumn, collect, execute};

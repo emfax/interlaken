@@ -152,6 +152,23 @@ pub async fn load_catalog(txn: &Txn) -> Result<InMemoryCatalog, EngineError> {
         })
         .map_err(invalid)?;
     }
+    if interlaken_storage::catalog::table(txn, super::tables::MEMBERSHIP_MIRRORS)
+        .await?
+        .is_some()
+    {
+        for row in read_all(txn, super::tables::MEMBERSHIP_MIRRORS, Vec::new()).await? {
+            let column = |i| id_at(&row, i).map(ColumnId::new);
+            ir.add_membership_mirror(MembershipDef {
+                member: text_at(&row, 0)?.into(),
+                group: text_at(&row, 1)?.into(),
+                edges: TableId::new(id_at(&row, 2)?),
+                edge_columns: (column(3)?, column(4)?),
+                closure: TableId::new(id_at(&row, 5)?),
+                closure_columns: (column(6)?, column(7)?, column(8)?),
+            })
+            .map_err(invalid)?;
+        }
+    }
     load_foreign_keys(txn, &mut ir).await?;
     Ok(ir)
 }

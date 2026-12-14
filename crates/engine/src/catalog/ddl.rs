@@ -164,7 +164,7 @@ pub async fn drop_table(txn: &Txn, name: &str) -> Result<(), EngineError> {
             )));
         }
     }
-    for row in read_all(txn, MEMBERSHIPS, Vec::new()).await? {
+    for row in super::tables::membership_rows(txn, Vec::new()).await? {
         if super::tables::int4_at(&row, 2)? == id || super::tables::int4_at(&row, 5)? == id {
             return Err(invalid(format!(
                 "table {name} holds the membership of {} in {}",
@@ -441,63 +441,144 @@ pub async fn drop_entity(txn: &Txn, name: &str) -> Result<(), EngineError> {
     Ok(())
 }
 
-/// Declare a membership between two entity types (ADR-0017).
+/// Declare a membership between two entity types (ADR-0017), or another
+/// source of one another namespace declared (ADR-0046 §4): its own edges,
+/// in its own namespace, and a closure table that mirrors the first
+/// source's. Returns whether it is another source; the caller then fills
+/// its closure table ([`seed_membership_source`]).
 ///
 /// # Errors
 ///
-/// Returns [`EngineError::InvalidDefinition`] if it is already declared,
-/// or storage's error if a table or column doesn't exist. Reloading the
-/// catalog afterwards rejects, with [`EngineError::InvalidDefinition`],
-/// undeclared entity types and columns whose types don't match: member
-/// and descendant columns must have the member entity's key type, group
-/// and ancestor columns the group entity's key type, and the path count
-/// `int8`.
-pub async fn declare_membership(txn: &Txn, spec: &MembershipSpec) -> Result<(), EngineError> {
+/// Returns [`EngineError::InvalidDefinition`] if the edges' namespace
+/// already declares it, or storage's error if a table or column doesn't
+/// exist. Reloading the catalog afterwards rejects, with
+/// [`EngineError::InvalidDefinition`], undeclared entity types and columns
+/// whose types don't match: member and descendant columns must have the
+/// member entity's key type, group and ancestor columns the group entity's
+/// key type, and the path count `int8`.
+pub async fn declare_membership(txn: &Txn, spec: &MembershipSpec) -> Result<bool, EngineError> {
     let edges = user_table(txn, &spec.edges).await?;
     let closure = user_table(txn, &spec.closure).await?;
-    rows::insert(
-        txn,
-        &stored(txn, MEMBERSHIPS).await?,
-        vec![
-            Datum::Text(spec.member.clone()),
-            Datum::Text(spec.group.clone()),
-            table_id(&edges),
-            column_of(&edges, &spec.edge_columns.0)?,
-            column_of(&edges, &spec.edge_columns.1)?,
-            table_id(&closure),
-            column_of(&closure, &spec.closure_columns.0)?,
-            column_of(&closure, &spec.closure_columns.1)?,
-            column_of(&closure, &spec.closure_columns.2)?,
-        ],
-    )
-    .await
-    .map_err(|e| {
-        exists_as(
-            e,
-            format!(
-                "the membership of {} in {} already exists",
-                spec.member, spec.group
-            ),
-        )
-    })?;
+    let row = vec![
+        Datum::Text(spec.member.clone()),
+        Datum::Text(spec.group.clone()),
+        table_id(&edges),
+        column_of(&edges, &spec.edge_columns.0)?,
+        column_of(&edges, &spec.edge_columns.1)?,
+        table_id(&closure),
+        column_of(&closure, &spec.closure_columns.0)?,
+        column_of(&closure, &spec.closure_columns.1)?,
+        column_of(&closure, &spec.closure_columns.2)?,
+    ];
+    let exists = || format!("the membership of {} in {} already exists", spec.member, spec.group);
+    let key = vec![Datum::Text(spec.member.clone()), Datum::Text(spec.group.clone())];
+    let sources = super::tables::membership_rows(txn, key).await?;
+    if sources.is_empty() {
+        rows::insert(txn, &stored(txn, MEMBERSHIPS).await?, row)
+            .await
+            .map_err(|e| exists_as(e, exists()))?;
+        bump_schema_version(txn).await?;
+        return Ok(false);
+    }
+    // One source per namespace: the edges' (ADR-0046 §4).
+    let namespace = super::namespaces::namespace_of(edges.name());
+    let tables = catalog::tables(txn).await?;
+    for source in &sources {
+        let id = super::tables::int4_at(source, 2)?;
+        if tables.iter().any(|t| t.id().get() == id && super::namespaces::namespace_of(t.name()) == namespace) {
+            return Err(invalid(exists()));
+        }
+    }
+    rows::insert(txn, &super::tables::membership_mirrors(txn).await?, row)
+        .await
+        .map_err(|e| exists_as(e, exists()))?;
     bump_schema_version(txn).await?;
+    Ok(true)
+}
+
+/// Fill the closure table of the membership source of `member` in `group`
+/// whose edges are `edges`, just declared as another source: a copy of the
+/// first source's closure, then its own edges counted in every source's
+/// (ADR-0046 §4).
+///
+/// # Errors
+///
+/// Returns [`EngineError::Exec`] if the closure table isn't empty, an edge
+/// would close a cycle, or a membership its edges compose into isn't
+/// declared; or storage's error.
+pub(crate) async fn seed_membership_source(txn: &Txn, member: &str, group: &str, edges: &str) -> Result<(), EngineError> {
+    txn.next_statement();
+    let ir = super::load_catalog(txn).await?;
+    let sources = ir.membership_sources(&interlaken_ir::Ident::new(member), &interlaken_ir::Ident::new(group));
+    let edges_id = user_table(txn, edges).await?.id().get();
+    let source = sources
+        .iter()
+        .find(|m| i64::from(m.edges.get()) == i64::from(edges_id))
+        .ok_or_else(|| invalid(format!("the membership of {member} in {group} has no source with edges {edges}")))?;
+    interlaken_exec::copy_closure(txn, &ir, &sources[0], source).await?;
+    txn.next_statement();
+    interlaken_exec::count_edges(txn, &ir, source, true, memory()).await?;
+    txn.next_statement();
     Ok(())
 }
 
-/// Remove a membership's declaration; its tables stay.
+/// Take the edges of the membership source of `member` in `group` whose
+/// edges table has id `edges` out of every closure they reach, as deleting
+/// them would: before it's dropped while other sources remain, whose
+/// closures would otherwise keep its paths (ADR-0046 §4).
 ///
 /// # Errors
 ///
-/// Returns [`EngineError::InvalidDefinition`] if there is no such membership.
-pub async fn drop_membership(txn: &Txn, member: &str, group: &str) -> Result<(), EngineError> {
-    let key = [
-        Datum::Text(member.to_owned()),
-        Datum::Text(group.to_owned()),
-    ];
-    if !rows::delete(txn, &stored(txn, MEMBERSHIPS).await?, &key).await? {
+/// Returns [`EngineError::Exec`] if a closure is inconsistent with its
+/// edges, or storage's error.
+pub(crate) async fn retract_membership_source(txn: &Txn, member: &str, group: &str, edges: i32) -> Result<(), EngineError> {
+    let ir = super::load_catalog(txn).await?;
+    let sources = ir.membership_sources(&interlaken_ir::Ident::new(member), &interlaken_ir::Ident::new(group));
+    if let Some(source) = sources.iter().find(|m| i64::from(m.edges.get()) == i64::from(edges)) {
+        interlaken_exec::count_edges(txn, &ir, source, false, memory()).await?;
+        txn.next_statement();
+    }
+    Ok(())
+}
+
+/// The memory budget of a membership change's closure maintenance.
+fn memory() -> std::sync::Arc<interlaken_exec::QueryMemory> {
+    interlaken_exec::QueryMemory::new(interlaken_exec::DEFAULT_QUERY_BUDGET, None)
+}
+
+/// Remove the source of a membership whose edges table has id `edges`; its
+/// tables stay. If it was the first source, the next one's closure, a
+/// mirror of it, becomes the one read. Its edges' paths stay in the other
+/// sources' closures unless [`retract_membership_source`] took them out.
+///
+/// # Errors
+///
+/// Returns [`EngineError::InvalidDefinition`] if there is no such source.
+pub async fn drop_membership(txn: &Txn, member: &str, group: &str, edges: i32) -> Result<(), EngineError> {
+    let key = vec![Datum::Text(member.to_owned()), Datum::Text(group.to_owned())];
+    let sources = super::tables::membership_rows(txn, key.clone()).await?;
+    let Some(position) = sources
+        .iter()
+        .map(|r| super::tables::int4_at(r, 2))
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .position(|id| *id == edges)
+    else {
         return Err(invalid(format!(
             "the membership of {member} in {group} does not exist"
         )));
+    };
+    let mirror_key = |row: &[Datum]| -> Vec<Datum> { row[..3].to_vec() };
+    if position == 0 {
+        rows::delete(txn, &stored(txn, MEMBERSHIPS).await?, &key).await?;
+        if let Some(next) = sources.get(1) {
+            // The next source becomes the first.
+            rows::delete(txn, &super::tables::membership_mirrors(txn).await?, &mirror_key(next)).await?;
+            txn.next_statement();
+            rows::insert(txn, &stored(txn, MEMBERSHIPS).await?, next.clone()).await?;
+        }
+    } else {
+        rows::delete(txn, &super::tables::membership_mirrors(txn).await?, &mirror_key(&sources[position])).await?;
     }
     bump_schema_version(txn).await?;
     Ok(())

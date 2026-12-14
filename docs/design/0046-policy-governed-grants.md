@@ -15,7 +15,7 @@ superseded-by:
 
 ## Status
 
-Accepted (2026-12-13). Nothing is built yet. Replaces ADR-0042 §4's confinement and narrows §3's rule on DDL across namespaces. Asked for by Terbo ADR-0035 (the Platform's customers editing their own parties records) and Terbo ADR-0038 (granting across Apps).
+Accepted (2026-12-13). §4's memberships from several namespaces revised on 2026-12-14: one closure over every source's edges, mirrored in each source's closure table, in place of per-source closures unioned when read. Replaces ADR-0042 §4's confinement and narrows §3's rule on DDL across namespaces. Asked for by Terbo ADR-0035 (the Platform's customers editing their own parties records) and Terbo ADR-0038 (granting across Apps).
 
 ## Summary
 
@@ -89,8 +89,9 @@ A namespace may add any types, memberships and policies of its own, but nothing 
 - **Policy sets** are replaced per scope. A namespace's set never contains, removes or overrides another's policies.
 - **Forbids always bind.** Permit-unless-forbid means no permit from any set overrides a `forbid` from the owner's set or the baseline (§3).
 - **Impact analysis shows the widening.** A proposal adding policies on another namespace's types reports, per type, which principals and actions gain access, so whoever applies it sees what it adds to what existed (ADR-0030).
-- **Memberships between the same pair of types from several namespaces** combine: `User in parties::Company` from `api` and from `portal` are two edge sources, and `principal in resource` is true through either. Each is dropped only by its own namespace. Closures are kept per source and unioned when read. This replaces the one-per-pair rule for memberships from different namespaces. Within one namespace a pair is still declared once.
-- **Composed memberships** (ADR-0017) are kept for each combination of sources, under the namespace whose declaration completes the path.
+- **Memberships between the same pair of types from several namespaces** combine: `User in parties::Company` from `api` and from `portal` are two edge sources, and `principal in resource` is true through either. Each is dropped only by its own namespace. This replaces the one-per-pair rule for memberships from different namespaces. Within one namespace a pair is still declared once.
+- **One closure, mirrored** (revised 2026-12-14): the closure of a pair is one, over every source's edges. Each source names its own closure table, and every edge change, from any source, is written to each of them alike, so any is complete; the first source's is read. Closures can't be kept per source: a path may use edges from several sources, so no source's table could hold its own count consistently as edges come and go, and per-combination composition would need a closure for every combination. A new source's closure table starts as a copy of the first's, then its own edges are counted. A dropped source's edges are taken out of every closure first, so the others keep only their own paths. Each edge change writes one table per source.
+- **Composed memberships** (ADR-0017) are per pair, as before: they're kept by the same mirrored closures, and a pair a composition needs is declared once by any namespace.
 
 ### 5. DDL across namespaces
 
@@ -146,7 +147,16 @@ ADR-0042 §3's "DDL that crosses namespaces needs ownership of both" becomes: ne
   - **No separate type-to-sets index:** routing is recomputed whenever a provider is built. Providers were already cached by the versions of every set, so that key covers every contributing set.
   - **Staleness:** activating a set supersedes pending proposals for its own scope, and for the namespaces its permits and forbids concern. Policies that only read another namespace's types in conditions don't supersede that namespace's proposals.
   - **Impact analysis** compares the whole effective providers, so it covers the other namespaces' types.
-- [ ] **Phase 3: Memberships from several namespaces** - Per-source edges and closures, unioned reads, composition per combination, independent drops.
+- [x] **Phase 3: Memberships from several namespaces** - Per-source edges, one mirrored closure, independent drops.
+
+  *As implemented (2026-12-14):*
+  - **Catalog:** the first source of a pair stays in `engine_memberships`; others are in `engine_membership_mirrors` (keyed by member, group and edges table), created on first use so older databases need no migration. `Catalog::membership_sources` returns them, the first first, and `all_membership_sources` every one. `membership` and `memberships_of` still return the first source of each pair, so reads, the policy store, schemas and principal loading are unchanged.
+  - **Maintenance** (`interlaken-exec`, `closure.rs`): each closure in a plan carries its mirrors, written with every flush; an edges table of any source plans maintenance; `guard_dml` refuses DML on every source's closure table. `count_edges` adds or takes away a source's edges as inserting or deleting them would, and `copy_closure` fills a new source's (empty) closure table from the first's.
+  - **Declaring** another source: one per namespace (the edges'), refused otherwise as `already exists`; its closure table must be empty; the engine copies the closure, then counts the source's existing edges.
+  - **Dropping:** `Session::drop_membership` drops the only source, or of several, the search path's first namespace's, or else the one the principal owns; it needs the owner of that source's namespace. With other sources left, its edges are taken out first. Dropping the first source makes the next one's closure the one read. Dropping a namespace takes its sources' edges out of the remaining sources' closures before dropping them.
+  - **Dumps** declare every source.
+  - **Not changed:** a membership whose only source is dropped still leaves its paths in composed closures, as before.
+  - **Tests** (`tests/membership_sources.rs`): two sources combining, existing edges counted at declaration, closures alike, one per namespace, the owner dropping its own and not another's, the search path choosing, the first source dropped with the next read, a new source starting from a copy, and a namespace drop taking its edges away.
 - [ ] **Phase 4: Revoking** - Revocation as a proposal in the granted set.
 
 ## Consequences

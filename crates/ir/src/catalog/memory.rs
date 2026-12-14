@@ -89,6 +89,9 @@ pub struct InMemoryCatalog {
     entities: HashMap<Ident, Arc<EntityDef>>,
     /// Memberships by (member, group).
     memberships: HashMap<(Ident, Ident), Arc<MembershipDef>>,
+    /// Further sources of memberships, by member and group type, in the
+    /// order they were declared (ADR-0046 §4).
+    mirrors: HashMap<(Ident, Ident), Vec<Arc<MembershipDef>>>,
     /// Foreign keys by name.
     foreign_keys: BTreeMap<Ident, Arc<ForeignKeyDef>>,
     /// Principal types with no table (ADR-0042), ordered by name.
@@ -107,6 +110,7 @@ impl InMemoryCatalog {
             function_names: HashMap::new(),
             entities: HashMap::new(),
             memberships: HashMap::new(),
+            mirrors: HashMap::new(),
             foreign_keys: BTreeMap::new(),
             principal_types: std::collections::BTreeSet::new(),
         }
@@ -334,6 +338,53 @@ impl InMemoryCatalog {
     /// Returns [`CatalogError::InvalidEntity`] if either entity type is
     /// undeclared, the membership exists, or a table or column is missing.
     pub fn add_membership(&mut self, membership: MembershipDef) -> Result<(), CatalogError> {
+        let key = (membership.member.clone(), membership.group.clone());
+        if self.memberships.contains_key(&key) {
+            return Err(CatalogError::InvalidEntity {
+                name: format!("{} in {}", membership.member, membership.group),
+                reason: "already declared".into(),
+            });
+        }
+        self.check_membership(&membership)?;
+        self.memberships.insert(key, Arc::new(membership));
+        Ok(())
+    }
+
+    /// Add another source of a declared membership (ADR-0046 §4): its own
+    /// edges, and a closure table that mirrors the first source's.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::InvalidEntity`] if the membership isn't
+    /// declared, a source already uses the edges or closure table, or a
+    /// column is missing or has the wrong type, as for
+    /// [`Self::add_membership`].
+    pub fn add_membership_mirror(&mut self, membership: MembershipDef) -> Result<(), CatalogError> {
+        let name = format!("{} in {}", membership.member, membership.group);
+        let key = (membership.member.clone(), membership.group.clone());
+        let Some(first) = self.memberships.get(&key) else {
+            return Err(CatalogError::InvalidEntity {
+                name,
+                reason: "another source needs the membership declared first".into(),
+            });
+        };
+        let mirrors = self.mirrors.get(&key).map(Vec::as_slice).unwrap_or_default();
+        let shared = std::iter::once(first)
+            .chain(mirrors)
+            .any(|m| [m.edges, m.closure].iter().any(|t| *t == membership.edges || *t == membership.closure));
+        if shared {
+            return Err(CatalogError::InvalidEntity {
+                name,
+                reason: "each source has edges and closure tables of its own".into(),
+            });
+        }
+        self.check_membership(&membership)?;
+        self.mirrors.entry(key).or_default().push(Arc::new(membership));
+        Ok(())
+    }
+
+    /// Check a membership's types and columns.
+    fn check_membership(&self, membership: &MembershipDef) -> Result<(), CatalogError> {
         let name = format!("{} in {}", membership.member, membership.group);
         for ty in [&membership.member, &membership.group] {
             if !self.entities.contains_key(ty) {
@@ -342,13 +393,6 @@ impl InMemoryCatalog {
                     reason: format!("entity type {ty} is not declared"),
                 });
             }
-        }
-        let key = (membership.member.clone(), membership.group.clone());
-        if self.memberships.contains_key(&key) {
-            return Err(CatalogError::InvalidEntity {
-                name,
-                reason: "already declared".into(),
-            });
         }
         let (m, g) = membership.edge_columns;
         self.check_columns(&name, membership.edges, &[m, g])?;
@@ -376,7 +420,6 @@ impl InMemoryCatalog {
                 });
             }
         }
-        self.memberships.insert(key, Arc::new(membership));
         Ok(())
     }
 
@@ -479,6 +522,17 @@ impl Catalog for InMemoryCatalog {
         self.memberships
             .get(&(member.clone(), group.clone()))
             .cloned()
+    }
+
+    /// Return every source of a membership, the first declared first.
+    fn membership_sources(&self, member: &Ident, group: &Ident) -> Vec<Arc<MembershipDef>> {
+        let key = (member.clone(), group.clone());
+        self.memberships
+            .get(&key)
+            .into_iter()
+            .chain(self.mirrors.get(&key).into_iter().flatten())
+            .cloned()
+            .collect()
     }
 
     /// Return the configured schema version.

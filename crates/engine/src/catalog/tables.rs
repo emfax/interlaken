@@ -41,6 +41,10 @@ pub(crate) const ENTITIES: &str = "engine_entities";
 pub(crate) const ATTRIBUTES: &str = "engine_attributes";
 /// Membership declarations.
 pub(crate) const MEMBERSHIPS: &str = "engine_memberships";
+/// Further sources of memberships, declared by other namespaces than the
+/// first source's (ADR-0046 §4): as `engine_memberships`, keyed by member,
+/// group and edges table. Created when the first is declared.
+pub(crate) const MEMBERSHIP_MIRRORS: &str = "engine_membership_mirrors";
 /// Foreign key declarations (ADR-0035).
 pub(crate) const FOREIGN_KEYS: &str = "engine_foreign_keys";
 /// The column pairs of each foreign key.
@@ -323,6 +327,45 @@ pub(crate) async fn bump_schema_version(txn: &Txn) -> Result<u64, EngineError> {
     )
     .await?;
     Ok(next)
+}
+
+/// Return the table of further membership sources, creating it in a
+/// database that has none yet.
+pub(crate) async fn membership_mirrors(txn: &Txn) -> Result<TableDef, EngineError> {
+    if let Some(table) = catalog::table(txn, MEMBERSHIP_MIRRORS).await? {
+        return Ok(table);
+    }
+    let int4 = |n: &str| ColumnDef::new(n, ColumnType::Int4).not_null();
+    let text = |n: &str| ColumnDef::new(n, ColumnType::Text).not_null();
+    Ok(catalog::create_table(
+        txn,
+        catalog::TableSpec {
+            name: MEMBERSHIP_MIRRORS.into(),
+            columns: vec![
+                text("member"),
+                text("grp"),
+                int4("edges"),
+                int4("edge_member"),
+                int4("edge_group"),
+                int4("closure"),
+                int4("closure_descendant"),
+                int4("closure_ancestor"),
+                int4("closure_paths"),
+            ],
+            primary_key: vec!["member".into(), "grp".into(), "edges".into()],
+        },
+    )
+    .await?)
+}
+
+/// Return every membership source's row: the first sources'
+/// (`engine_memberships`), then the others' (`engine_membership_mirrors`).
+pub(crate) async fn membership_rows(txn: &Txn, prefix: Vec<Datum>) -> Result<Vec<Vec<Datum>>, EngineError> {
+    let mut rows = read_all(txn, MEMBERSHIPS, prefix.clone()).await?;
+    if catalog::table(txn, MEMBERSHIP_MIRRORS).await?.is_some() {
+        rows.extend(read_all(txn, MEMBERSHIP_MIRRORS, prefix).await?);
+    }
+    Ok(rows)
 }
 
 /// Read every row of engine table `name` whose primary key starts with `prefix`.

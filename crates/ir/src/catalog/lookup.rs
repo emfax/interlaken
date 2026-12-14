@@ -63,6 +63,25 @@ pub trait Catalog: Send + Sync {
         Vec::new()
     }
 
+    /// Return every source of the membership of `member` entities in
+    /// `group` entities (ADR-0046 §4): the first declared, which
+    /// [`Self::membership`] returns, then those other namespaces declared
+    /// since, each with its own edges and a closure table mirroring the
+    /// first's. The first's alone by default.
+    fn membership_sources(&self, member: &Ident, group: &Ident) -> Vec<Arc<MembershipDef>> {
+        self.membership(member, group).into_iter().collect()
+    }
+
+    /// Return every source of every membership, as
+    /// [`Self::membership_sources`] does.
+    fn all_membership_sources(&self) -> Vec<Arc<MembershipDef>> {
+        self.entities()
+            .iter()
+            .flat_map(|e| self.memberships_of(&e.name))
+            .flat_map(|m| self.membership_sources(&m.member, &m.group))
+            .collect()
+    }
+
     /// Return every foreign key, ordered by name (ADR-0035). None by default.
     fn foreign_keys(&self) -> Vec<Arc<ForeignKeyDef>> {
         Vec::new()

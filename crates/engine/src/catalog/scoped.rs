@@ -101,6 +101,11 @@ impl Catalog for Scoped<'_> {
         self.inner.memberships_of(member)
     }
 
+    /// Return every source of a membership.
+    fn membership_sources(&self, member: &Ident, group: &Ident) -> Vec<Arc<MembershipDef>> {
+        self.inner.membership_sources(member, group)
+    }
+
     /// Return every foreign key.
     fn foreign_keys(&self) -> Vec<Arc<ForeignKeyDef>> {
         self.inner.foreign_keys()

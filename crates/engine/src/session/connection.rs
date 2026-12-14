@@ -1394,12 +1394,20 @@ impl Session {
             may_change(step, &[from, catalog::namespace_of(&spec.closure)]).await?;
             let wanted = [crate::policy::Wanted::of(&spec.group, "membership")];
             grant(step, grantor.as_ref(), from, &wanted, true).await?;
-            catalog::declare_membership(step.txn, &spec).await
+            // Another namespace's source of a declared membership starts
+            // with the closure as it stands, plus its own edges (ADR-0046 §4).
+            if catalog::declare_membership(step.txn, &spec).await? {
+                catalog::seed_membership_source(step.txn, &spec.member, &spec.group, &spec.edges).await?;
+            }
+            Ok(())
         })
         .await
     }
 
-    /// Remove a membership's declaration.
+    /// Remove a membership's source: the only one, or of several (ADR-0046
+    /// §4), the one in the search path's first namespace, or else the one
+    /// in a namespace the principal owns. Other sources keep the membership,
+    /// without this one's edges.
     ///
     /// # Errors
     ///
@@ -1408,27 +1416,53 @@ impl Session {
         self.run(Kind::Catalog, async |step: &Step<'_>| {
             let member = existing(step, ObjectKind::Entity, member).await?;
             let group = existing(step, ObjectKind::Entity, group).await?;
-            // A membership is dropped by its own namespace's owner: the
-            // namespace of its edges (ADR-0046 §4).
             use interlaken_ir::catalog::Catalog as _;
             let ir = step.catalog.as_ref();
-            let edges = ir
-                .memberships_of(&interlaken_ir::Ident::new(member.as_str()))
+            let sources: Vec<(i32, String)> = ir
+                .membership_sources(&interlaken_ir::Ident::new(member.as_str()), &interlaken_ir::Ident::new(group.as_str()))
                 .iter()
-                .find(|m| m.group.as_str() == group)
-                .and_then(|m| ir.table_by_id(m.edges))
-                .map(|t| t.name.joined());
-            match &edges {
-                Some(edges) => may_change(step, &[catalog::namespace_of(edges)]).await?,
-                None => {
-                    may_change(
-                        step,
-                        &[catalog::namespace_of(&member), catalog::namespace_of(&group)],
-                    )
-                    .await?;
-                }
+                .filter_map(|m| ir.table_by_id(m.edges).map(|t| (i32::try_from(m.edges.get()).unwrap_or(i32::MAX), t.name.joined())))
+                .collect();
+            if sources.is_empty() {
+                may_change(step, &[catalog::namespace_of(&member), catalog::namespace_of(&group)]).await?;
+                return Err(EngineError::InvalidDefinition(format!(
+                    "the membership of {member} in {group} does not exist"
+                )));
             }
-            catalog::drop_membership(step.txn, &member, &group).await
+            // A membership's source is dropped by its own namespace's
+            // owner: the namespace of its edges (ADR-0046 §4). With several,
+            // the search path's first namespace's, or else the only one
+            // the principal owns.
+            let (edges, name) = match sources.as_slice() {
+                [only] => only.clone(),
+                several => {
+                    let first = step.search_path.first().map(String::as_str);
+                    let mut chosen = several.iter().find(|(_, t)| Some(catalog::namespace_of(t)) == first).cloned();
+                    if chosen.is_none() {
+                        let mut owned = Vec::new();
+                        for source in several {
+                            if catalog::owns(step.txn, &step.context.principal, catalog::namespace_of(&source.1)).await? {
+                                owned.push(source.clone());
+                            }
+                        }
+                        if let [only] = owned.as_slice() {
+                            chosen = Some(only.clone());
+                        }
+                    }
+                    chosen.ok_or_else(|| {
+                        EngineError::InvalidDefinition(format!(
+                            "namespaces {} each declare the membership of {member} in {group}: drop it with the search path starting at the one whose to drop",
+                            several.iter().map(|(_, t)| catalog::namespace_of(t)).collect::<Vec<_>>().join(", ")
+                        ))
+                    })?
+                }
+            };
+            may_change(step, &[catalog::namespace_of(&name)]).await?;
+            if sources.len() > 1 {
+                // Its paths go from the closures the others keep.
+                catalog::retract_membership_source(step.txn, &member, &group, edges).await?;
+            }
+            catalog::drop_membership(step.txn, &member, &group, edges).await
         })
         .await
     }

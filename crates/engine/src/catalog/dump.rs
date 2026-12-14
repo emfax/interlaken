@@ -136,7 +136,11 @@ fn membership_statements(catalog: &InMemoryCatalog) -> Result<Vec<DdlStatement>,
     let mut entities = catalog.entities();
     entities.sort_by(|a, b| a.name.cmp(&b.name));
     for entity in entities {
-        for m in catalog.memberships_of(&entity.name) {
+        for m in catalog
+            .memberships_of(&entity.name)
+            .iter()
+            .flat_map(|m| catalog.membership_sources(&m.member, &m.group))
+        {
             let edges = table(catalog, m.edges)?;
             let closure = table(catalog, m.closure)?;
             out.push(DdlStatement::DeclareMembership(MembershipSpec {

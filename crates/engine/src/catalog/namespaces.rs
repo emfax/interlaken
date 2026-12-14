@@ -7,7 +7,7 @@ use interlaken_storage::{Txn, rows};
 
 use super::scoped::{PUBLIC, split_name, stored_name};
 use super::tables::{
-    ENTITIES, FOREIGN_KEYS, MEMBERSHIPS, PRINCIPAL_TYPES, bump_schema_version, read_all, text_at,
+    ENTITIES, FOREIGN_KEYS, PRINCIPAL_TYPES, bump_schema_version, read_all, text_at,
 };
 use crate::EngineError;
 
@@ -215,8 +215,9 @@ pub async fn drop_namespace(txn: &Txn, name: &str, cascade: bool) -> Result<(), 
         }
     }
     let mut memberships = Vec::new();
-    for row in read_all(txn, MEMBERSHIPS, Vec::new()).await? {
-        let (member, group) = (text_at(&row, 0)?, text_at(&row, 1)?);
+    let all_sources = super::tables::membership_rows(txn, Vec::new()).await?;
+    for row in &all_sources {
+        let (member, group) = (text_at(row, 0)?, text_at(row, 1)?);
         // A membership held in the namespace's tables goes with them, even
         // between other namespaces' types (ADR-0046 §4).
         let held = |i: usize| match row.get(i) {
@@ -224,7 +225,7 @@ pub async fn drop_namespace(txn: &Txn, name: &str, cascade: bool) -> Result<(), 
             _ => false,
         };
         if within(member, name) || within(group, name) || held(2) || held(5) {
-            memberships.push((member.to_owned(), group.to_owned()));
+            memberships.push((member.to_owned(), group.to_owned(), super::tables::int4_at(row, 2)?));
         }
     }
     let mut entities = Vec::new();
@@ -258,8 +259,21 @@ pub async fn drop_namespace(txn: &Txn, name: &str, cascade: bool) -> Result<(), 
         // Later steps read what earlier ones changed.
         txn.next_statement();
     }
-    for (member, group) in &memberships {
-        super::ddl::drop_membership(txn, member, group).await?;
+    // A source of a membership other namespaces also declare takes its
+    // edges out of their closures first, while every membership they
+    // compose with is still declared (ADR-0046 §4).
+    for (member, group, edges) in &memberships {
+        let survives = all_sources.iter().any(|row| {
+            text_at(row, 0).is_ok_and(|m| m == member)
+                && text_at(row, 1).is_ok_and(|g| g == group)
+                && !memberships.iter().any(|(m, g, e)| m == member && g == group && super::tables::int4_at(row, 2).is_ok_and(|id| id == *e))
+        });
+        if survives {
+            super::ddl::retract_membership_source(txn, member, group, *edges).await?;
+        }
+    }
+    for (member, group, edges) in &memberships {
+        super::ddl::drop_membership(txn, member, group, *edges).await?;
         // Later steps read what earlier ones changed.
         txn.next_statement();
     }

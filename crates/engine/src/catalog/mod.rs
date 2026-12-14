@@ -10,7 +10,7 @@ mod tables;
 mod types;
 
 pub(crate) use cache::CatalogCache;
-pub(crate) use ddl::create_principal_type;
+pub(crate) use ddl::{create_principal_type, retract_membership_source, seed_membership_source};
 pub use ddl::{
     add_column, create_foreign_key, create_index, create_table, declare_entity, declare_membership,
     declare_principal_type, drop_entity, drop_foreign_key, drop_index, drop_membership,
