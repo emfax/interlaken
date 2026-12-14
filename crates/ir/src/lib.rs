@@ -41,6 +41,7 @@ mod rel;
 pub mod resolve;
 mod schema;
 pub mod security;
+mod stack;
 pub mod text;
 mod types;
 mod typing;

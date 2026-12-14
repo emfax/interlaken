@@ -351,7 +351,9 @@ impl Verifier<'_> {
 
     /// Verify a relation and record the types of its output columns.
     fn rel(&mut self, rel: &Rel, outer: &[&Schema]) -> Result<Schema> {
-        let schema = self.rel_inner(rel, outer)?;
+        // Plans nest a level per join, so the verifier may need more stack
+        // than its caller's thread has.
+        let schema = crate::stack::deep(|| self.rel_inner(rel, outer))?;
         for c in &schema {
             self.types
                 .entry((c.out.binding, c.out.column))
@@ -810,8 +812,13 @@ impl Verifier<'_> {
     }
 
     /// Return the type of `expr`, with `env` the visible columns innermost first.
-    #[allow(clippy::too_many_lines)]
     fn expr(&mut self, expr: &Expr, env: &[&Schema]) -> Result<Type> {
+        crate::stack::deep(|| self.expr_inner(expr, env))
+    }
+
+    /// Return the type of `expr`, as [`Self::expr`] does, on the current stack.
+    #[allow(clippy::too_many_lines)]
+    fn expr_inner(&mut self, expr: &Expr, env: &[&Schema]) -> Result<Type> {
         let mismatch = |message: String| type_error(format!("{message} in {}", print_expr(expr)));
         let lifted = std::mem::take(&mut self.lifted);
         Ok(match expr {
