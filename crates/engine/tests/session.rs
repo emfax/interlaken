@@ -199,6 +199,71 @@ async fn every_column_type_survives_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+/// Assert deleting and updating with `returning` works on rows with jsonb
+/// columns, whether or not `returning` names them.
+async fn returning_reads_jsonb_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = create_single(dir.path()).await;
+    let mut root = session(&engine, admin());
+    root.create_table(&table(
+        "lines",
+        &[
+            ("id", "text"),
+            ("basis", "jsonb"),
+            ("note", "(option jsonb)"),
+        ],
+        &["id"],
+    ))
+    .await
+    .unwrap();
+    let insert = "(plan (insert lines (values (columns id basis note)
+        (row \"a\" (param 1 jsonb) (param 2 (option jsonb)))
+        (row \"b\" (param 1 jsonb) null)) (columns id basis note)))";
+    root.query(
+        insert,
+        vec![
+            Datum::Jsonb(r#"{"q": 1}"#.into()),
+            Datum::Jsonb("[2]".into()),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows(&mut root, "(plan (insert lines (values (columns id basis) (row \"c\" (cast \"[3]\" jsonb))) (columns id basis) (returning basis)))").await,
+        vec![vec![Datum::Jsonb("[3]".into())]]
+    );
+    rows(
+        &mut root,
+        "(plan (delete lines (filter (get lines) (= id \"c\"))))",
+    )
+    .await;
+    assert_eq!(
+        rows(&mut root, "(plan (update lines (filter (get lines) (= id \"a\")) (set note null) (returning id basis)))").await,
+        vec![vec![Datum::Text("a".into()), Datum::Jsonb(r#"{"q": 1}"#.into())]]
+    );
+    assert_eq!(
+        rows(
+            &mut root,
+            "(plan (delete lines (filter (get lines) (= id \"b\")) (returning id)))"
+        )
+        .await,
+        vec![vec![Datum::Text("b".into())]]
+    );
+    assert_eq!(
+        rows(
+            &mut root,
+            "(plan (delete lines (get lines) (returning id basis note)))"
+        )
+        .await,
+        vec![vec![
+            Datum::Text("a".into()),
+            Datum::Jsonb(r#"{"q": 1}"#.into()),
+            Datum::Null
+        ]]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 /// Assert a unique index's NULLs are distinct by default, as in SQL, and
 /// equal with `nones_distinct: false` (ADR-0034), through storage, after
 /// a restart too.

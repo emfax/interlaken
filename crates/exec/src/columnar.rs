@@ -180,6 +180,40 @@ pub fn build_array(ty: &DataType, values: &[Datum]) -> Result<ArrayRef, ExecErro
     })
 }
 
+/// Read the value at `row` of `array` as a value of IR type `ty`.
+///
+/// Arrow keeps `jsonb` as text, so [`datum_at`] alone reads it back as
+/// [`Datum::Text`]; this gives it, and jsonb inside arrays and records,
+/// its own variant again.
+///
+/// # Errors
+///
+/// As [`datum_at`].
+pub fn typed_datum_at(array: &dyn Array, row: usize, ty: &DataType) -> Result<Datum, ExecError> {
+    Ok(retype(datum_at(array, row)?, ty))
+}
+
+/// Give text read from Arrow for a `jsonb` type, at any depth, its own variant.
+fn retype(d: Datum, ty: &DataType) -> Datum {
+    match (d, ty) {
+        (Datum::Text(s), DataType::Scalar(ScalarType::Jsonb)) => Datum::Jsonb(s),
+        (Datum::Array(items), DataType::Array(element)) => Datum::Array(
+            items
+                .into_iter()
+                .map(|d| retype(d, &element.data))
+                .collect(),
+        ),
+        (Datum::Record(values), DataType::Record(fields)) => Datum::Record(
+            values
+                .into_iter()
+                .zip(fields)
+                .map(|(d, f)| retype(d, &f.ty.data))
+                .collect(),
+        ),
+        (d, _) => d,
+    }
+}
+
 /// Read the value at `row` of `array`.
 ///
 /// # Errors

@@ -26,7 +26,7 @@ use interlaken_storage::rows;
 use super::pull::{Pull, batch, into_stream};
 use super::scan::to_stored;
 use crate::closure::Maintainer;
-use crate::columnar::{build_array, datum_at};
+use crate::columnar::{build_array, typed_datum_at};
 use crate::error::ExecError;
 use crate::exec::{BatchStream, ExecContext, compile_over, execute};
 use crate::kernels::CompiledExpr;
@@ -128,12 +128,17 @@ fn until_error<T>(
 }
 
 impl DmlState {
-    /// Return the target rows of a batch (whole table rows), one per input row.
-    fn target_rows(b: &RecordBatch, key: &[usize]) -> Result<Vec<Vec<Datum>>, ExecError> {
+    /// Return the target rows of a batch (whole table rows of `types`), one per input row.
+    fn target_rows(
+        b: &RecordBatch,
+        key: &[usize],
+        types: &[Type],
+    ) -> Result<Vec<Vec<Datum>>, ExecError> {
         (0..b.num_rows())
             .map(|r| {
                 key.iter()
-                    .map(|&p| datum_at(b.column(p).as_ref(), r))
+                    .zip(types)
+                    .map(|(&p, ty)| typed_datum_at(b.column(p).as_ref(), r, &ty.data))
                     .collect()
             })
             .collect()
@@ -183,6 +188,7 @@ impl DmlState {
                     .collect::<Vec<_>>(),
             )
         };
+        let ir_types = self.types.clone();
         let mut written = Vec::new();
         match &mut self.write {
             Write::Insert(columns) => {
@@ -190,7 +196,7 @@ impl DmlState {
                 let (rows, failure) = until_error((0..b.num_rows()).map(|r| {
                     let mut row = vec![Datum::Null; width];
                     for (k, &c) in columns.iter().enumerate() {
-                        row[c] = datum_at(b.column(k).as_ref(), r)?;
+                        row[c] = typed_datum_at(b.column(k).as_ref(), r, &ir_types[c].data)?;
                     }
                     let encoded = stored_table_row(&row, &types)?;
                     Ok((row, encoded))
@@ -212,7 +218,7 @@ impl DmlState {
             }
             Write::Delete(key) => {
                 let key = key.clone();
-                let targets = Self::target_rows(b, &key)?;
+                let targets = Self::target_rows(b, &key, &ir_types)?;
                 let first = self.first_occurrences(&targets)?;
                 let (keys, failure) = until_error(first.iter().map(|&i| pk_of(&targets[i])));
                 let deleted = rows::delete_many(txn, stored, &keys).await?;
@@ -231,7 +237,7 @@ impl DmlState {
             }
             Write::Update(key, _) => {
                 let key = key.clone();
-                let targets = Self::target_rows(b, &key)?;
+                let targets = Self::target_rows(b, &key, &ir_types)?;
                 let selected = self.first_occurrences(&targets)?;
                 // New values are computed only for the rows actually updated.
                 let mask: BooleanArray = (0..b.num_rows())
@@ -250,7 +256,7 @@ impl DmlState {
                     let old = &targets[i];
                     let mut new = old.clone();
                     for (c, array) in &values {
-                        new[*c] = datum_at(array.as_ref(), k)?;
+                        new[*c] = typed_datum_at(array.as_ref(), k, &ir_types[*c].data)?;
                     }
                     let encoded = stored_table_row(&new, &types)?;
                     Ok((new, (pk_of(old)?, encoded)))
