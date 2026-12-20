@@ -140,7 +140,7 @@ pub(crate) async fn prepare(step: &Step<'_>, plan: &Plan) -> Result<Prepared, En
     .await?;
     let cached = step.engine.residuals.provider(
         provider.as_ref(),
-        step.engine.policy_key(&policies, &scopes),
+        step.engine.policy_key(&policies, &scopes, catalog.schema_version().get()),
     );
     let provider: &dyn interlaken_ir::security::PolicyProvider = if step.use_caches {
         &cached

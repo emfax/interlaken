@@ -57,6 +57,13 @@ pub trait Catalog: Send + Sync {
         Vec::new()
     }
 
+    /// Return the entity types declared able to act as principals, ordered
+    /// by name (ADR-0047). None by default; while there are none, every
+    /// entity type may act.
+    fn principal_entities(&self) -> Vec<Ident> {
+        Vec::new()
+    }
+
     /// Return every membership whose member type is `member`. None by default.
     fn memberships_of(&self, member: &Ident) -> Vec<Arc<MembershipDef>> {
         let _ = member;

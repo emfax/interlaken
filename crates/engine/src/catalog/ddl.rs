@@ -347,21 +347,19 @@ pub async fn declare_entity(txn: &Txn, spec: &EntitySpec) -> Result<(), EngineEr
 /// no attributes or ancestors. A principal type is only a name, so
 /// declaring one that is already declared changes nothing.
 ///
+/// Declared for an entity type, it marks that type as able to act
+/// (ADR-0047). Once one entity type is marked, only marked entity types and
+/// the principal types with no table may be principals, so Cedar checks
+/// policies with those alone.
+///
 /// # Errors
 ///
-/// Returns [`EngineError::InvalidDefinition`] if the name is an entity
-/// type, or isn't an identifier (in a namespace, `ns.Name`).
+/// Returns [`EngineError::InvalidDefinition`] if the name isn't an
+/// identifier (in a namespace, `ns.Name`).
 pub async fn declare_principal_type(txn: &Txn, name: &str) -> Result<(), EngineError> {
     let bare = super::split_name(name).1;
     if bare.is_empty() || !bare.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err(invalid(format!("{name:?} isn't a principal type name")));
-    }
-    let entities = stored(txn, ENTITIES).await?;
-    if rows::get(txn, &entities, &[Datum::Text(name.to_owned())])
-        .await?
-        .is_some()
-    {
-        return Err(invalid(format!("{name} is an entity type")));
     }
     let table = match catalog::table(txn, PRINCIPAL_TYPES).await? {
         Some(table) => table,
@@ -401,7 +399,8 @@ pub(crate) async fn create_principal_type(txn: &Txn, name: &str) -> Result<(), E
     Ok(())
 }
 
-/// Remove a principal type with no table.
+/// Remove a principal type with no table, or an entity type's mark as able
+/// to act (ADR-0047).
 ///
 /// # Errors
 ///
@@ -437,6 +436,10 @@ pub async fn drop_entity(txn: &Txn, name: &str) -> Result<(), EngineError> {
     let key = vec![Datum::Text(name.to_owned())];
     if !rows::delete(txn, &stored(txn, ENTITIES).await?, &key).await? {
         return Err(invalid(format!("entity type {name} does not exist")));
+    }
+    // It no longer acts either (ADR-0047).
+    if let Some(types) = catalog::table(txn, PRINCIPAL_TYPES).await? {
+        rows::delete(txn, &types, &key).await?;
     }
     let attributes = stored(txn, ATTRIBUTES).await?;
     for row in read_all(txn, ATTRIBUTES, key).await? {

@@ -1360,7 +1360,10 @@ impl Session {
     }
 
     /// Declare a principal type that no table backs, such as `Admin` or
-    /// `Service`, so policies can name its principals (ADR-0042).
+    /// `Service`, so policies can name its principals (ADR-0042); or, for an
+    /// entity type such as `User`, mark it as able to act (ADR-0047). Once
+    /// one entity type is marked, only marked entity types and principal
+    /// types with no table may be principals.
     ///
     /// # Errors
     ///
@@ -1374,7 +1377,8 @@ impl Session {
         .await
     }
 
-    /// Remove a principal type that no table backs.
+    /// Remove a principal type that no table backs, or an entity type's
+    /// mark as able to act (ADR-0047).
     ///
     /// # Errors
     ///

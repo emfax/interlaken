@@ -417,10 +417,8 @@ impl CedarProvider {
             .iter()
             .map(ToString::to_string)
             .collect();
-        let principals = entity_types
-            .iter()
-            .map(|t| (*t).to_owned())
-            .chain(principal_only.iter().cloned())
+        let principals = super::schema::acting_types(catalog.as_ref(), entity_types)
+            .into_iter()
             .collect();
         Ok(Self {
             catalog,

@@ -225,8 +225,8 @@ async fn leakproof_statements(
 
 /// Return statements that recreate the user schema on a new database, in
 /// an order that satisfies each statement's dependencies: namespaces,
-/// principal types, tables with their indexes, entity types, memberships,
-/// foreign keys, then function properties.
+/// principal types, tables with their indexes, entity types and which of
+/// them may act, memberships, foreign keys, then function properties.
 ///
 /// Objects in `public` are named unqualified, so the statements are meant
 /// to run with the default search path.
@@ -257,6 +257,13 @@ pub async fn schema_statements(txn: &Txn) -> Result<Vec<DdlStatement>, EngineErr
         out.extend(table_statements(table)?);
     }
     out.extend(entity_statements(&catalog)?);
+    // Marks on entity types that may act, once those are declared (ADR-0047).
+    out.extend(
+        catalog
+            .principal_entities()
+            .into_iter()
+            .map(|t| DdlStatement::DeclarePrincipalType(t.as_str().to_owned())),
+    );
     out.extend(membership_statements(&catalog)?);
     out.extend(foreign_key_statements(&catalog)?);
     out.extend(leakproof_statements(txn, &catalog).await?);

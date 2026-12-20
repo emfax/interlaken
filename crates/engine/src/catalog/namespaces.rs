@@ -240,7 +240,8 @@ pub async fn drop_namespace(txn: &Txn, name: &str, cascade: bool) -> Result<(), 
     if catalog::table(txn, PRINCIPAL_TYPES).await?.is_some() {
         for row in read_all(txn, PRINCIPAL_TYPES, Vec::new()).await? {
             let ty = text_at(&row, 0)?;
-            if within(ty, name) {
+            // An entity type's mark goes with the entity type (ADR-0047).
+            if within(ty, name) && !entities.iter().any(|e| e == ty) {
                 principal_types.push(ty.to_owned());
             }
         }

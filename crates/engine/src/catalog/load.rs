@@ -131,8 +131,13 @@ pub async fn load_catalog(txn: &Txn) -> Result<InMemoryCatalog, EngineError> {
         .is_some()
     {
         for row in read_all(txn, super::tables::PRINCIPAL_TYPES, Vec::new()).await? {
-            ir.add_principal_type(text_at(&row, 0)?.into())
-                .map_err(invalid)?;
+            let name: Ident = text_at(&row, 0)?.into();
+            // An entity type's name marks it as able to act (ADR-0047).
+            if interlaken_ir::catalog::Catalog::entity_by_name(&ir, &name).is_some() {
+                ir.add_principal_entity(name).map_err(invalid)?;
+            } else {
+                ir.add_principal_type(name).map_err(invalid)?;
+            }
         }
     }
     if let Some(entity) = attributes.keys().next() {

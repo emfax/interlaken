@@ -96,6 +96,8 @@ pub struct InMemoryCatalog {
     foreign_keys: BTreeMap<Ident, Arc<ForeignKeyDef>>,
     /// Principal types with no table (ADR-0042), ordered by name.
     principal_types: std::collections::BTreeSet<Ident>,
+    /// Entity types declared able to act as principals (ADR-0047).
+    principal_entities: std::collections::BTreeSet<Ident>,
 }
 
 impl InMemoryCatalog {
@@ -113,6 +115,7 @@ impl InMemoryCatalog {
             mirrors: HashMap::new(),
             foreign_keys: BTreeMap::new(),
             principal_types: std::collections::BTreeSet::new(),
+            principal_entities: std::collections::BTreeSet::new(),
         }
     }
 
@@ -131,6 +134,25 @@ impl InMemoryCatalog {
             });
         }
         self.principal_types.insert(name);
+        Ok(())
+    }
+
+    /// Declare entity type `name` able to act as a principal (ADR-0047).
+    /// Once one is, only such entity types and the principal types with no
+    /// table may act.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::InvalidEntity`] if `name` isn't a declared
+    /// entity type.
+    pub fn add_principal_entity(&mut self, name: Ident) -> Result<(), CatalogError> {
+        if !self.entities.contains_key(&name) {
+            return Err(CatalogError::InvalidEntity {
+                name: name.to_string(),
+                reason: "isn't a declared entity type".into(),
+            });
+        }
+        self.principal_entities.insert(name);
         Ok(())
     }
 
@@ -498,6 +520,10 @@ impl Catalog for InMemoryCatalog {
     /// Return the principal types with no table, ordered by name.
     fn principal_types(&self) -> Vec<Ident> {
         self.principal_types.iter().cloned().collect()
+    }
+
+    fn principal_entities(&self) -> Vec<Ident> {
+        self.principal_entities.iter().cloned().collect()
     }
 
     /// Return every membership of `member` entities, ordered by group type.

@@ -15,7 +15,7 @@ superseded-by:
 
 ## Status
 
-Implemented, in all four phases. The *As implemented* notes after the phases record where the result differs from this design, chiefly: objects in `public` are stored unqualified; an entity type replaces a principal type of the same name; and namespaces' policy sets live in tables of their own beside the unchanged baseline table.
+Implemented, in all four phases. The *As implemented* notes after the phases record where the result differs from this design, chiefly: objects in `public` are stored unqualified; an entity type replaces a principal type of the same name; and namespaces' policy sets live in tables of their own beside the unchanged baseline table. ADR-0047 amends the generated schema's principals: once an entity type is marked as able to act, only marked entity types and principal types with no table are principals.
 
 ## Summary
 

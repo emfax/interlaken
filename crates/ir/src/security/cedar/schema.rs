@@ -132,10 +132,9 @@ pub fn cedar_schema(
         .map(|t| to_cedar(t))
         .collect::<Vec<_>>()
         .join(", ");
-    let principals = entity_types
+    let principals = acting_types(catalog, entity_types)
         .iter()
         .map(|t| to_cedar(t))
-        .chain(principal_only.iter().map(|t| to_cedar(t)))
         .collect::<Vec<_>>()
         .join(", ");
     let actions: Vec<String> = Action::ALL
@@ -153,6 +152,28 @@ pub fn cedar_schema(
         ));
     }
     Ok(out.join("\n"))
+}
+
+/// Return the types whose principals may act, of `entity_types` and the
+/// principal types with no table: the entity types declared able to act
+/// and every principal type with no table, or while no entity type is so
+/// declared, every one of `entity_types` (ADR-0047).
+///
+/// Every action applies to these as principals, so Cedar checks each
+/// policy that doesn't fix its principal's type with each of them.
+#[must_use]
+pub fn acting_types(catalog: &dyn Catalog, entity_types: &[&str]) -> Vec<String> {
+    let declared: std::collections::BTreeSet<String> = catalog
+        .principal_entities()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    entity_types
+        .iter()
+        .filter(|t| declared.is_empty() || declared.contains(**t))
+        .map(|t| (*t).to_owned())
+        .chain(catalog.principal_types().iter().map(ToString::to_string))
+        .collect()
 }
 
 /// Return the resource type each of `policies` constrains its resource to,

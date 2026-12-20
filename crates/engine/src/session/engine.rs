@@ -157,19 +157,24 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
-    /// Return a key for the policy state of `policies` and `scopes`,
-    /// distinct for every distinct state this process has seen: the
-    /// residual cache's policy version (ADR-0042).
+    /// Return a key for the policy state of `policies` and `scopes` over
+    /// the catalog at `schema_version`, distinct for every distinct state
+    /// this process has seen: the residual cache's policy version
+    /// (ADR-0042). The provider is built over the catalog, which decides,
+    /// for one, which types may act (ADR-0047), so a schema change misses.
     pub(crate) fn policy_key(
         &self,
         policies: &ActivePolicies,
         scopes: &[crate::policy::ScopedPolicies],
+        schema_version: u64,
     ) -> i64 {
-        if scopes.is_empty() {
-            return policies.version;
-        }
         let state: Vec<(String, i64)> = std::iter::once((String::new(), policies.version))
             .chain(scopes.iter().map(|s| (s.scope.clone(), s.version)))
+            // No namespace's name starts with a NUL.
+            .chain(std::iter::once((
+                "\0schema".to_owned(),
+                i64::try_from(schema_version).unwrap_or(i64::MAX),
+            )))
             .collect();
         let mut states = self.policy_states.lock().expect("policy state lock");
         let next = -i64::try_from(states.len()).unwrap_or(i64::MAX) - 1;

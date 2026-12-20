@@ -49,6 +49,21 @@ fn generated_schema() {
     assert_eq!(schema, expected);
 }
 
+#[test]
+/// Assert that once an entity type is marked as able to act, the actions
+/// apply only to marked types and principal types with no table as
+/// principals, while every entity type stays a resource (ADR-0047).
+fn only_marked_types_act() {
+    let mut catalog = catalog();
+    catalog.add_principal_type("Admin".into()).unwrap();
+    let schema = cedar_schema(&catalog, &TYPES, APP).unwrap();
+    assert!(schema.contains("principal: [Group, User, Folder, Doc, Admin], resource: [Group, User, Folder, Doc]"), "{schema}");
+    catalog.add_principal_entity("User".into()).unwrap();
+    assert!(catalog.add_principal_entity("Nobody".into()).is_err());
+    let schema = cedar_schema(&catalog, &TYPES, APP).unwrap();
+    assert!(schema.contains("principal: [User, Admin], resource: [Group, User, Folder, Doc]"), "{schema}");
+}
+
 /// Return a security context for user `principal` in tenant `tenant`.
 fn context(principal: i64, tenant: &str) -> SecurityContext {
     let mut context = SecurityContext::new(EntityUid::long("User", principal));

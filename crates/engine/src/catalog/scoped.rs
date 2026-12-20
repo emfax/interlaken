@@ -96,6 +96,11 @@ impl Catalog for Scoped<'_> {
         self.inner.principal_types()
     }
 
+    /// Return the entity types declared able to act.
+    fn principal_entities(&self) -> Vec<Ident> {
+        self.inner.principal_entities()
+    }
+
     /// Return the memberships of `member` entities.
     fn memberships_of(&self, member: &Ident) -> Vec<Arc<MembershipDef>> {
         self.inner.memberships_of(member)

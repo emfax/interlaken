@@ -1,5 +1,6 @@
 //! Principal types with no table (ADR-0042 phase 1, backlog
-//! `undeclared-principal-types`).
+//! `undeclared-principal-types`), and entity types marked as able to act
+//! (ADR-0047).
 
 mod support;
 
@@ -111,20 +112,13 @@ permit (principal is Service, action == Action::"read", resource);"#,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-/// Assert a principal type can't take an entity type's name, redeclaring
-/// one changes nothing, and an entity type replaces a principal type of the
-/// same name.
+/// Assert redeclaring a principal type changes nothing, and an entity type
+/// replaces a principal type of the same name. (Declaring an entity type's
+/// name marks it as able to act: see `entity_types_that_may_act`.)
 async fn names_are_exclusive() {
     let dir = tempfile::tempdir().unwrap();
     let engine = database(dir.path()).await;
     let mut root = session(&engine, admin());
-    assert_eq!(
-        root.declare_principal_type("Doc")
-            .await
-            .unwrap_err()
-            .sqlstate(),
-        "42P16"
-    );
     // Declared at creation; declaring it again changes nothing.
     root.declare_principal_type("Admin").await.unwrap();
     root.create_table(&table("admins", &[("id", "text")], &["id"]))
@@ -165,4 +159,55 @@ async fn cedar_activates_without_entity_types() {
         .unwrap();
     root.verify_policies(id).await.unwrap();
     root.activate_policies(id, true).await.unwrap();
+}
+
+/// Return how many docs `who` reads.
+async fn docs(engine: &Engine, who: EntityUid) -> usize {
+    session(engine, who)
+        .query("(plan (get docs))", Vec::new())
+        .await
+        .unwrap()
+        .row_count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Assert that once an entity type is marked as able to act, only marked
+/// entity types and principal types with no table are principals: others
+/// are denied, even by a policy written for them, which no longer applies.
+/// The mark is dumped after the entity type, and dropping it restores the
+/// rule that every entity type may act.
+async fn entity_types_that_may_act() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = database(dir.path()).await;
+    let mut root = session(&engine, admin());
+    let own = r#"permit (principal is User, action == Action::"read", resource is Doc) when { resource.owner == principal };"#;
+    let itself = r#"permit (principal is Doc, action == Action::"read", resource is Doc) when { principal == resource };"#;
+    activate_cedar(&mut root, &format!("permit (principal is Admin, action, resource);\n{own}\n{itself}")).await;
+    root.query(
+        "(plan (insert docs (values (columns a b) (row 1 1) (row 2 2)) (columns id owner)))",
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    // With no entity type marked, any may act.
+    assert_eq!(docs(&engine, EntityUid::long("Doc", 1)).await, 1);
+    assert_eq!(docs(&engine, EntityUid::long("User", 1)).await, 1);
+
+    root.declare_principal_type("User").await.unwrap();
+    assert_eq!(docs(&engine, EntityUid::long("User", 1)).await, 1);
+    assert_eq!(docs(&engine, EntityUid::long("Doc", 1)).await, 0, "a Doc can't act");
+    assert_eq!(docs(&engine, admin()).await, 2, "principal types with no table still act");
+    // The policy for docs acting still activates, and still doesn't apply.
+    activate_cedar(&mut root, &format!("permit (principal is Admin, action, resource);\n{own}\n{itself}")).await;
+    assert_eq!(docs(&engine, EntityUid::long("Doc", 1)).await, 0);
+
+    // The mark is dumped after the entity type it marks.
+    let text = root.schema_text().await.unwrap();
+    let entity = text.find("(declare-entity User").expect(&text);
+    let mark = text.find("(declare-principal-type User)").expect(&text);
+    assert!(entity < mark, "{text}");
+
+    // Dropping the mark lets every entity type act again.
+    root.drop_principal_type("User").await.unwrap();
+    assert_eq!(docs(&engine, EntityUid::long("Doc", 1)).await, 1);
 }
