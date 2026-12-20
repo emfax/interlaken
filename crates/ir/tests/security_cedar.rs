@@ -116,6 +116,32 @@ fn cedar_policies_end_to_end() {
     assert!(CedarProvider::new(invalid, shared, &TYPES, APP).is_err());
 }
 
+#[test]
+/// Assert policies validated once are not trusted beyond what was
+/// validated: a policy that passed is checked again against another
+/// schema, a set with one invalid policy still fails beside policies that
+/// passed, and a failure is not remembered as a pass.
+fn validation_is_remembered_only_for_the_same_schema() {
+    let shared: Arc<dyn interlaken_ir::catalog::Catalog> = Arc::new(catalog());
+    let tenant = r#"permit (principal, action == Action::"read", resource is Doc) when { context.app.tenant == "a" };"#;
+    let titled = r#"permit (principal, action == Action::"read", resource is Doc) when { resource.title == "x" };"#;
+    let invalid = r#"permit (principal, action == Action::"read", resource is Doc) when { resource.owner.nickname == "x" };"#;
+    for _ in 0..2 {
+        assert!(CedarProvider::new(&format!("{tenant}\n{titled}"), shared.clone(), &TYPES, APP).is_ok());
+    }
+    assert!(
+        CedarProvider::new(&format!("{titled}\n{invalid}"), shared.clone(), &TYPES, APP).is_err(),
+        "an invalid policy fails beside one that passed"
+    );
+    assert!(CedarProvider::new(invalid, shared.clone(), &TYPES, APP).is_err(), "a failure isn't remembered");
+    let region = "{ \"region\": String }";
+    assert!(
+        CedarProvider::new(tenant, shared.clone(), &TYPES, region).is_err(),
+        "a policy that passed is validated again against another schema"
+    );
+    assert!(CedarProvider::new(titled, shared, &TYPES, region).is_ok());
+}
+
 /// Box an expression.
 fn bx(e: SecExpr) -> Box<SecExpr> {
     Box::new(e)

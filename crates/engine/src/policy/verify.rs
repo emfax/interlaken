@@ -190,6 +190,24 @@ pub async fn verify_locally(
     verifier: &str,
     base: &SecurityContext,
 ) -> Result<Vec<GateResult>, EngineError> {
+    verify_locally_with(txn, catalog, proposal_id, verifier, base, None).await
+}
+
+/// Run the gates as [`verify_locally`] does, comparing the proposal with
+/// `current`, the provider of the active policies over `catalog`, when the
+/// caller has it, rather than building it again.
+///
+/// # Errors
+///
+/// As for [`verify_locally`].
+pub(crate) async fn verify_locally_with(
+    txn: &Txn,
+    catalog: Arc<dyn Catalog>,
+    proposal_id: i64,
+    verifier: &str,
+    base: &SecurityContext,
+    current_provider: Option<Arc<dyn interlaken_ir::security::PolicyProvider>>,
+) -> Result<Vec<GateResult>, EngineError> {
     let proposal = proposal(txn, proposal_id)
         .await?
         .ok_or(EngineError::ProposalNotFound(proposal_id))?;
@@ -241,13 +259,16 @@ pub async fn verify_locally(
                 warnings.is_empty(),
                 warnings.join("; "),
             ));
-            let current_provider = super::scopes::effective(
-                &current,
-                &scopes,
-                super::scopes::Replacing::Nothing,
-                catalog.clone(),
-                &settings.app_context,
-            )?;
+            let current_provider = match current_provider {
+                Some(provider) => provider,
+                None => Arc::from(super::scopes::effective(
+                    &current,
+                    &scopes,
+                    super::scopes::Replacing::Nothing,
+                    catalog.clone(),
+                    &settings.app_context,
+                )?),
+            };
             let data = entity_snapshot(txn, catalog.as_ref()).await?;
             let report = impact_analysis(
                 current_provider.as_ref(),

@@ -29,7 +29,6 @@ use crate::catalog::{
 use crate::error::EngineError;
 use crate::policy::{
     GateResult, PolicyDocument, PolicySettings, activate, set_policy_settings, submit_proposal,
-    verify_locally,
 };
 use crate::privileges::{self, Privilege, Privileges};
 use crate::telemetry;
@@ -1774,8 +1773,21 @@ impl Session {
             .run(Kind::Policy, async |step: &Step<'_>| {
                 may_change_policies(step, proposal).await?;
                 may_grant(step, grantor.as_ref(), proposal, false).await?;
+                // The active policies' provider, which statements of this
+                // transaction or others have likely built already.
+                let policies = crate::policy::load_policies(step.txn).await?;
+                let scopes = crate::policy::load_scopes(step.txn).await?;
+                let settings = crate::policy::policy_settings(step.txn).await?;
+                let current = step.engine.provider(
+                    &step.catalog,
+                    &policies,
+                    &scopes,
+                    &settings.app_context,
+                    step.use_caches,
+                    step.local,
+                )?;
                 let catalog: Arc<dyn interlaken_ir::catalog::Catalog> = step.catalog.clone();
-                verify_locally(step.txn, catalog, proposal, &verifier, &base).await
+                crate::policy::verify_locally_with(step.txn, catalog, proposal, &verifier, &base, Some(current)).await
             })
             .await;
         record_proposal("verify", &result);

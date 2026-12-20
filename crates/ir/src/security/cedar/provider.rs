@@ -289,6 +289,68 @@ fn on_cedar_stack<R>(f: impl FnOnce() -> R) -> R {
     stacker::maybe_grow(CEDAR_RED_ZONE, CEDAR_STACK, f)
 }
 
+/// How many schemas [`VALIDATED`] remembers policies for.
+const VALIDATED_SCHEMAS: usize = 16;
+
+/// The policies that passed strict validation, by the exact schema text
+/// they passed against, newest schema last. Validating is a function of the
+/// two alone, so this is shared by every database in the process.
+static VALIDATED: std::sync::Mutex<std::collections::VecDeque<(String, HashSet<String>)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Validate `all` strictly against `schema`, generated as `schema_text`,
+/// skipping the policies that already passed against the same text.
+///
+/// Cedar validates each policy on its own and the schema once, so the set
+/// passes exactly when every policy does. Building the provider for each
+/// namespace on every policy change, each with the baseline and the
+/// policies of other namespaces on its types, would otherwise validate the
+/// same policies again and again (ADR-0042).
+fn validate(
+    schema_text: &str,
+    schema: &Schema,
+    all: &PolicySet,
+) -> Result<cedar_policy::ValidationResult, SecurityError> {
+    let texts: Vec<(String, &cedar_policy::Policy)> =
+        all.policies().map(|p| (p.to_string(), p)).collect();
+    let mut pending = PolicySet::new();
+    {
+        let validated = VALIDATED.lock().expect("validated policies lock");
+        let known = validated
+            .iter()
+            .find(|(text, _)| text == schema_text)
+            .map(|(_, policies)| policies);
+        for (text, policy) in &texts {
+            if !known.is_some_and(|known| known.contains(text)) {
+                pending
+                    .add((*policy).clone())
+                    .map_err(|e| cedar_error("policies", e))?;
+            }
+        }
+    }
+    let validation = Validator::new(schema.clone()).validate(&pending, ValidationMode::Strict);
+    if validation.validation_passed() {
+        let mut validated = VALIDATED.lock().expect("validated policies lock");
+        let at = match validated.iter().position(|(text, _)| text == schema_text) {
+            Some(at) => at,
+            None => {
+                if validated.len() == VALIDATED_SCHEMAS {
+                    validated.pop_front();
+                }
+                validated.push_back((schema_text.to_owned(), HashSet::new()));
+                validated.len() - 1
+            }
+        };
+        let policies = &mut validated[at].1;
+        for (text, policy) in texts {
+            if pending.policy(policy.id()).is_some() {
+                policies.insert(text);
+            }
+        }
+    }
+    Ok(validation)
+}
+
 impl CedarProvider {
     /// Construct a provider for Cedar `policies`, validating them against the
     /// schema generated from `catalog` for `entity_types`, with `app_context`
@@ -318,7 +380,7 @@ impl CedarProvider {
         let (schema, _) =
             Schema::from_cedarschema_str(&schema_text).map_err(|e| cedar_error("schema", e))?;
         let all = PolicySet::from_str(policies).map_err(|e| cedar_error("policies", e))?;
-        let validation = Validator::new(schema.clone()).validate(&all, ValidationMode::Strict);
+        let validation = validate(&schema_text, &schema, &all)?;
         if !validation.validation_passed() {
             let errors: Vec<String> = validation
                 .validation_errors()

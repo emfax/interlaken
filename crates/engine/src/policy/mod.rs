@@ -40,3 +40,4 @@ pub use tables::{
     policy_settings, set_policy_settings,
 };
 pub use verify::{Gate, GateResult, record_verification, verifications, verify_locally};
+pub(crate) use verify::verify_locally_with;
