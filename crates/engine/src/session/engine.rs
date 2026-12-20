@@ -80,6 +80,57 @@ struct ProviderEntry {
     provider: Arc<dyn PolicyProvider>,
 }
 
+impl ProviderEntry {
+    /// Whether this provider was built for `policies`, `scopes` and
+    /// `app_context`.
+    fn built_for(
+        &self,
+        policies: &ActivePolicies,
+        scopes: &[crate::policy::ScopedPolicies],
+        app_context: &str,
+    ) -> bool {
+        self.policy_version == policies.version
+            && self.document == policies.document
+            && self.scopes == scopes
+            && self.app_context == app_context
+    }
+}
+
+/// What one transaction reuses between its statements once DDL or a
+/// policy change has made the shared caches inapplicable: the catalog it
+/// last loaded and the provider built over it. A catalog, policy or
+/// administrative statement, or a rollback to a savepoint, clears it.
+#[derive(Default)]
+pub(crate) struct TxnCache {
+    /// The catalog as the transaction last loaded it.
+    catalog: Mutex<Option<Arc<InMemoryCatalog>>>,
+    /// The provider built over that catalog.
+    provider: Mutex<Option<ProviderEntry>>,
+}
+
+impl TxnCache {
+    /// Return the transaction's catalog, loading it if nothing has been
+    /// kept since the cache was last cleared.
+    pub(crate) async fn catalog(
+        &self,
+        txn: &interlaken_storage::Txn,
+    ) -> Result<Arc<InMemoryCatalog>, EngineError> {
+        if let Some(catalog) = self.catalog.lock().expect("txn catalog lock").as_ref() {
+            return Ok(catalog.clone());
+        }
+        let catalog = Arc::new(crate::catalog::load_catalog(txn).await?);
+        *self.catalog.lock().expect("txn catalog lock") = Some(catalog.clone());
+        Ok(catalog)
+    }
+
+    /// Forget the catalog and provider: the transaction's catalog or
+    /// policies may have changed.
+    pub(crate) fn clear(&self) {
+        *self.catalog.lock().expect("txn catalog lock") = None;
+        *self.provider.lock().expect("txn provider lock") = None;
+    }
+}
+
 /// What the engine's sessions share.
 pub(crate) struct Inner {
     /// The storage.
@@ -126,7 +177,9 @@ impl Inner {
     }
 
     /// Return the policy provider for `policies` over `catalog`, reusing
-    /// the last one built if `use_cache` and nothing it depends on changed.
+    /// the last one built if `use_cache` and nothing it depends on changed,
+    /// or else the one `local` kept if it was built over this very catalog
+    /// for the same policies.
     pub(crate) fn provider(
         &self,
         catalog: &Arc<InMemoryCatalog>,
@@ -134,6 +187,7 @@ impl Inner {
         scopes: &[crate::policy::ScopedPolicies],
         app_context: &str,
         use_cache: bool,
+        local: &TxnCache,
     ) -> Result<Arc<dyn PolicyProvider>, EngineError> {
         let version = catalog.schema_version().get();
         if catalog.entities().is_empty() {
@@ -144,10 +198,23 @@ impl Inner {
         if use_cache
             && let Some(entry) = self.providers.lock().expect("provider lock").as_ref()
             && entry.schema_version == version
-            && entry.policy_version == policies.version
-            && entry.document == policies.document
-            && entry.scopes == scopes
-            && entry.app_context == app_context
+            && entry.built_for(policies, scopes, app_context)
+        {
+            return Ok(entry.provider.clone());
+        }
+        // In a transaction whose catalog or policies changed, the version
+        // isn't committed and says nothing; the catalog the transaction
+        // kept does, as it's dropped whenever either may change.
+        let kept = !use_cache
+            && local
+                .catalog
+                .lock()
+                .expect("txn catalog lock")
+                .as_ref()
+                .is_some_and(|kept| Arc::ptr_eq(kept, catalog));
+        if kept
+            && let Some(entry) = local.provider.lock().expect("txn provider lock").as_ref()
+            && entry.built_for(policies, scopes, app_context)
         {
             return Ok(entry.provider.clone());
         }
@@ -159,6 +226,16 @@ impl Inner {
             shared,
             app_context,
         )?);
+        if kept {
+            *local.provider.lock().expect("txn provider lock") = Some(ProviderEntry {
+                schema_version: version,
+                policy_version: policies.version,
+                document: policies.document.clone(),
+                scopes: scopes.to_vec(),
+                app_context: app_context.to_owned(),
+                provider: provider.clone(),
+            });
+        }
         if use_cache {
             *self.providers.lock().expect("provider lock") = Some(ProviderEntry {
                 schema_version: version,

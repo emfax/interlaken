@@ -18,7 +18,7 @@ use interlaken_storage::{Freshness, SavepointId, Storage, Txn, TxnOptions};
 use tokio::task::JoinHandle;
 use tracing::Instrument;
 
-use super::engine::Engine;
+use super::engine::{Engine, Inner, TxnCache};
 use super::pipeline::{Step, exec_context, parse, pin, prepare};
 use super::result::QueryResult;
 use super::stream::{Execution, Meter, QueryStream};
@@ -218,6 +218,22 @@ async fn existing(step: &Step<'_>, kind: ObjectKind, name: &str) -> Result<Strin
     catalog::resolve_existing(step.txn, step.search_path, kind, name).await
 }
 
+/// Return the catalog a statement runs with: the shared cache's for its
+/// committed version, or once the transaction has changed its catalog or
+/// policies, the one the transaction keeps until it next may change.
+async fn statement_catalog(
+    engine: &Inner,
+    local: &TxnCache,
+    txn: &Txn,
+    dirty: bool,
+) -> Result<Arc<InMemoryCatalog>, EngineError> {
+    if dirty {
+        local.catalog(txn).await
+    } else {
+        engine.catalogs.catalog(txn, false).await
+    }
+}
+
 /// An open transaction.
 struct Open {
     /// The statement runner (ADR-0026).
@@ -230,6 +246,8 @@ struct Open {
     catalog_dirty: bool,
     /// A policy change ran in this transaction.
     policies_dirty: bool,
+    /// The catalog and provider its statements reuse once it is dirty.
+    cache: Arc<TxnCache>,
 }
 
 impl Open {
@@ -540,6 +558,7 @@ impl Session {
             statements: 0,
             catalog_dirty: false,
             policies_dirty: false,
+            cache: Arc::default(),
         });
         self.usage = Usage::default();
     }
@@ -659,7 +678,9 @@ impl Session {
     /// error if the savepoint is not open.
     pub async fn rollback_to(&mut self, savepoint: SavepointId) -> Result<(), EngineError> {
         self.settle().await?;
-        Ok(self.open()?.exec.rollback_to(savepoint)?)
+        let open = self.open()?;
+        open.cache.clear();
+        Ok(open.exec.rollback_to(savepoint)?)
     }
 
     /// Release `savepoint`, keeping its writes.
@@ -751,12 +772,13 @@ impl Session {
             open.policies_dirty,
             open.statement_options(),
         );
+        let local = Arc::clone(&open.cache);
         let deadline = timeout.map(|limit| Instant::now() + limit);
         let result = open
             .exec
             .statement(async |txn: &Txn| {
                 let work = async {
-                    let catalog = engine.catalogs.catalog(txn, catalog_dirty).await?;
+                    let catalog = statement_catalog(&engine, &local, txn, catalog_dirty || policies_dirty).await?;
                     let privileges = privileges::privileges(txn, &context.principal).await?;
                     // Catalog statements check ownership themselves (ADR-0042).
                     if kind == Kind::Admin && !privileges.admin {
@@ -776,6 +798,7 @@ impl Session {
                         context,
                         privileges,
                         use_caches: !catalog_dirty && !policies_dirty,
+                        local: &local,
                         options,
                         deadline,
                         search_path,
@@ -802,6 +825,11 @@ impl Session {
                 }
             })
             .await;
+        // Whatever it did, even undone, a statement other than a query may
+        // have changed what the transaction's cache holds.
+        if kind != Kind::Query {
+            open.cache.clear();
+        }
         if result.is_ok() {
             match kind {
                 Kind::Catalog => open.catalog_dirty = true,
@@ -981,11 +1009,12 @@ impl Session {
             open.policies_dirty,
             open.statement_options(),
         );
+        let local = Arc::clone(&open.cache);
         let txn = open.exec.txn();
         let written_before = txn.write_set_bytes();
         let reads = Arc::new(UsageCounters::default());
         let work = async {
-            let catalog = engine.catalogs.catalog(txn, catalog_dirty).await?;
+            let catalog = statement_catalog(engine, &local, txn, catalog_dirty || policies_dirty).await?;
             let privileges = privileges::privileges(txn, &context.principal).await?;
             let step = Step {
                 engine,
@@ -994,6 +1023,7 @@ impl Session {
                 context,
                 privileges,
                 use_caches: !catalog_dirty && !policies_dirty,
+                local: &local,
                 options,
                 deadline,
                 search_path,

@@ -53,6 +53,9 @@ pub(crate) struct Step<'a> {
     /// Whether the shared caches apply: not after DDL or a policy change
     /// in this transaction, whose versions aren't committed.
     pub(crate) use_caches: bool,
+    /// What the transaction reuses between its statements when the shared
+    /// caches don't apply.
+    pub(crate) local: &'a super::engine::TxnCache,
     /// Evaluation settings (`now()`, the random seed) for the transaction.
     pub(crate) options: ExecOptions,
     /// When the statement times out, if it has a timeout.
@@ -126,6 +129,7 @@ pub(crate) async fn prepare(step: &Step<'_>, plan: &Plan) -> Result<Prepared, En
         &scopes,
         &settings.app_context,
         step.use_caches,
+        step.local,
     )?;
     let entities = load_entities(
         step.txn,

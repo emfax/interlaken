@@ -6,6 +6,7 @@ use interlaken_engine::catalog::{AttributeSpec, EntitySpec};
 use interlaken_engine::policy::{PolicyDocument, PolicyLanguage};
 use interlaken_engine::{Engine, EngineError, Session};
 use interlaken_ir::security::EntityUid;
+use interlaken_storage::TxnOptions;
 use support::session::{admin, create, session, table};
 
 /// Return user `n`.
@@ -272,4 +273,49 @@ async fn rls_names_namespaced_types() {
         "the baseline forbids it"
     );
     assert_eq!(count(&engine, admin(), "app.todos").await, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Assert a transaction that changed its catalog reuses its catalog and
+/// policies between statements only until they next may change: a policy
+/// activated in it governs its next statement, and a table created after
+/// a savepoint is gone once the transaction rolls back to it.
+async fn a_changed_transaction_sees_its_own_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = database(dir.path()).await;
+    let mut owner = session(&engine, user(1));
+    let read = |table: &str| format!("(plan (get {table}))");
+    owner.begin(TxnOptions::default()).await.unwrap();
+    owner
+        .create_table(&table("app.notes", &[("id", "int8")], &["id"]))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let rows = owner.query(&read("app.todos"), Vec::new()).await.unwrap();
+        assert_eq!(rows.row_count(), 0, "nothing grants user 1 its todos yet");
+    }
+    scoped(
+        &mut owner,
+        "app",
+        r#"permit (principal, action == Action::"read", resource is app::Todo) when { resource.owner == principal };"#,
+    )
+    .await
+    .unwrap();
+    let rows = owner.query(&read("app.todos"), Vec::new()).await.unwrap();
+    assert_eq!(rows.row_count(), 1, "the policy activated in the transaction applies");
+
+    let savepoint = owner.savepoint().await.unwrap();
+    owner
+        .create_table(&table("app.drafts", &[("id", "int8")], &["id"]))
+        .await
+        .unwrap();
+    owner.query(&read("app.drafts"), Vec::new()).await.unwrap();
+    owner.rollback_to(savepoint).await.unwrap();
+    let gone = owner.query(&read("app.drafts"), Vec::new()).await.unwrap_err();
+    assert_eq!(gone.sqlstate(), "42P01", "the rolled-back table is gone");
+    owner.rollback_to(savepoint).await.unwrap();
+    let rows = owner.query(&read("app.todos"), Vec::new()).await.unwrap();
+    assert_eq!(rows.row_count(), 1);
+    owner.commit().await.unwrap();
+    assert_eq!(count(&engine, user(1), "app.todos").await, 1);
 }
