@@ -109,6 +109,31 @@ async fn foreign_keys_stay_on_one_side() {
         .unwrap();
 }
 
+#[test]
+/// Assert a feed waits after a commit that wrote only separate tables, and
+/// then delivers the next main one. It runs on a thread of its own: a feed
+/// that spins never yields, so no timeout inside its runtime would fire.
+fn feeds_wait_after_separate_commits() {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (engine, mut root) = database(dir.path()).await;
+            let mut feed = engine.changes(ChangeFilter::tables(["accounts"]), None).await.unwrap();
+            put(&mut root, "keys", 1).await;
+            let waited = tokio::time::timeout(Duration::from_millis(200), feed.next()).await;
+            assert!(waited.is_err(), "nothing the feed follows changed");
+            assert_eq!(feed.position(), engine.storage().visible_ts(), "the commit was passed over");
+            put(&mut root, "accounts", 2).await;
+            let batch = feed.next().await.unwrap().unwrap();
+            assert_eq!(batch.changes.len(), 1);
+            done.send(()).unwrap();
+        });
+    });
+    finished.recv_timeout(Duration::from_secs(20)).expect("the feed waits rather than spins");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 /// Assert the change log leaves separate tables out, and feeds and
 /// subscriptions over one are refused.

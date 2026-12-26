@@ -237,8 +237,15 @@ impl ChangeFeed {
                 }
                 continue;
             }
+            // Read before the log: entries are recorded before their
+            // timestamps are visible, so an empty log holds none up to it.
+            let visible = self.storage.visible_ts();
             let entries = self.storage.read_changes(self.position, PAGE).await?;
             if entries.is_empty() {
+                // Commits that wrote no main table aren't in the log
+                // (ADR-0045 §2). Pass over them, or waiting for a commit
+                // after the position would return at once, for ever.
+                self.position = self.position.max(visible);
                 self.storage.wait_after(self.position).await;
                 continue;
             }
